@@ -44,7 +44,8 @@ permissions:
 jobs:
   build:
     name: Test and build unsigned release artifact
-    runs-on: ubuntu-latest
+    # Playwright 1.59.1 supports Ubuntu 24.04 (not ubuntu-26.04 rolled into ubuntu-latest).
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
