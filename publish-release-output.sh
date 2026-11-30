@@ -107,6 +107,7 @@ required_files=(
   "${OUT_DIR}/install-wait.sh.sig"
   "${OUT_DIR}/install-agent.sh"
   "${OUT_DIR}/install-agent.sh.sig"
+  "${OUT_DIR}/wait-agent-version.txt"
   "${OUT_DIR}/wait-agent-update.json"
   "${OUT_DIR}/wait-agent-update.json.sig"
   "${TARGET_MANIFEST}"
@@ -161,6 +162,11 @@ done
 
 main_version="$(jq -er '.versions.wait_main' "${OUT_DIR}/PROVENANCE.json")"
 agent_version="$(jq -er '.versions.wait_agent' "${OUT_DIR}/PROVENANCE.json")"
+agent_version_pointer="$(tr -d '\r\n' < "${OUT_DIR}/wait-agent-version.txt")"
+if [ "${agent_version_pointer}" != "${agent_version}" ]; then
+  echo "ERROR: wait-agent-version.txt (${agent_version_pointer}) does not match PROVENANCE.json .versions.wait_agent (${agent_version})" >&2
+  exit 1
+fi
 main_commit="$(jq -er '.inputs.wait_main.commit' "${OUT_DIR}/PROVENANCE.json")"
 agent_commit="$(jq -er '.inputs.wait_agent.commit' "${OUT_DIR}/PROVENANCE.json")"
 agent_release_required="$(jq -r '.release_plan.agent_release_required' "${OUT_DIR}/PROVENANCE.json")"
@@ -426,12 +432,13 @@ cleanup_partial_release() {
   if [ "${publish_succeeded}" = "1" ]; then
     return
   fi
-  if [ "${#CREATED_RELEASES[@]}" -gt 0 ]; then
+  local created=("${CREATED_RELEASES[@]+"${CREATED_RELEASES[@]}"}")
+  if [ "${#created[@]}" -gt 0 ]; then
     echo "Release failed; removing releases created by this run to restore the pre-release state" >&2
   fi
   local i entry repo tag
-  for ((i=${#CREATED_RELEASES[@]}-1; i>=0; i--)); do
-    entry="${CREATED_RELEASES[$i]}"
+  for ((i=${#created[@]}-1; i>=0; i--)); do
+    entry="${created[$i]}"
     repo="${entry%%|*}"
     tag="${entry#*|}"
     gh release delete "${tag}" --repo "${repo}" --cleanup-tag --yes >/dev/null 2>&1 ||
@@ -452,7 +459,7 @@ create_draft() {
   if [ -n "${target}" ]; then
     target_args=(--target "${target}")
   fi
-  gh release create "${tag}" "${assets[@]}" --repo "${repo}" --draft --title "Release ${tag}" --notes "${notes}" "${target_args[@]}"
+  gh release create "${tag}" "${assets[@]+"${assets[@]}"}" --repo "${repo}" --draft --title "Release ${tag}" --notes "${notes}" "${target_args[@]+"${target_args[@]}"}"
   CREATED_RELEASES+=("${repo}|${tag}")
 }
 

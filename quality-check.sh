@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="${ROOT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
 run_step() {
   local name="$1"
@@ -110,23 +110,38 @@ if [[ ${#workflow_files[@]} -eq 0 ]]; then
 fi
 # review-2026-08-17 P2-3: third-party Actions must be immutable commits (or image digests).
 run_step "workflows: immutable action refs" check_action_pins "${workflow_files[@]}"
-run_step "workflows: actionlint" "$ACTIONLINT_BIN" -shellcheck= "${workflow_files[@]}"
+actionlint_args=()
+if ! command -v shellcheck >/dev/null 2>&1; then
+  actionlint_args+=(-shellcheck=)
+fi
+run_step "workflows: actionlint" "$ACTIONLINT_BIN" "${actionlint_args[@]+"${actionlint_args[@]}"}" "${workflow_files[@]}"
 
 # review-2026-08-17 P2-10/P2-11/P2-31: keep one canonical installer
 # implementation and syntax-check every published/compatibility entry point.
 installer_scripts=(
   "${ROOT_DIR}/quality-check.sh"
   "${ROOT_DIR}/release-unified.sh"
+  "${ROOT_DIR}/release-version-plan.sh"
   "${ROOT_DIR}/wait-main/install-wait.sh"
   "${ROOT_DIR}/wait-agent-main/install.sh"
   "${ROOT_DIR}/wait-agent-main/scripts/verify-release-targets.sh"
   "${ROOT_DIR}/wait-release/install-wait.sh"
   "${ROOT_DIR}/wait-release/install-agent.sh"
   "${ROOT_DIR}/wait-release/release-unified.sh"
+  "${ROOT_DIR}/wait-release/release-version-plan.sh"
   "${ROOT_DIR}/wait-release/publish-release-output.sh"
   "${ROOT_DIR}/wait-release/tests/install-agent-smoke.sh"
   "${ROOT_DIR}/wait-release/tests/install-wait-smoke.sh"
 )
+version_plan_tests=()
+for version_plan_test in \
+  "${ROOT_DIR}/wait-release/release-version-plan-test.sh" \
+  "${ROOT_DIR}/wait-release/tests/release-version-plan-test.sh"; do
+  if [[ -f "$version_plan_test" ]]; then
+    installer_scripts+=("$version_plan_test")
+    version_plan_tests+=("$version_plan_test")
+  fi
+done
 # review-2026-09-20 R11: bash accepts only one script; remaining paths are arguments.
 for installer_script in "${installer_scripts[@]}"; do
   run_step "installers: bash syntax ${installer_script}" bash -n "$installer_script"
@@ -142,11 +157,19 @@ run_step \
   diff \
   "${ROOT_DIR}/release-unified.sh" \
   "${ROOT_DIR}/wait-release/release-unified.sh"
+run_step \
+  "release: version plan script copy" \
+  diff \
+  "${ROOT_DIR}/release-version-plan.sh" \
+  "${ROOT_DIR}/wait-release/release-version-plan.sh"
 run_step "installers: legacy agent compatibility help" \
   "${ROOT_DIR}/wait-agent-main/install.sh" --help
 run_step "release: Agent target manifest consistency" \
   "${ROOT_DIR}/wait-agent-main/scripts/verify-release-targets.sh" \
   --release-dir "${ROOT_DIR}/wait-release"
+for version_plan_test in "${version_plan_tests[@]+"${version_plan_tests[@]}"}"; do
+  run_step "release: version plan unit tests" bash "$version_plan_test"
+done
 run_step "installers: agent install/upgrade/rollback smoke" \
   "${ROOT_DIR}/wait-release/tests/install-agent-smoke.sh"
 run_step "installers: wait installer agent-uninstall menu convergence smoke" \
@@ -172,6 +195,8 @@ run_step "wait-web-next: npm audit (production)" bash -c "cd '${ROOT_DIR}/wait-w
 run_step "wait-web-next: npm audit (all)" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm audit --audit-level=moderate"
 run_step "wait-web-next: npm run test:unit" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run test:unit"
 run_step "wait-web-next: npm run build" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run build"
+run_step "wait-main: embedded frontend dist sync" \
+  diff -u "${ROOT_DIR}/wait-web-next/dist/index.html" "${ROOT_DIR}/wait-main/public/defaultTheme/dist/index.html"
 run_step "wait-web-next: npm run lint" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run lint"
 run_step "wait-web-next: npm run test:e2e" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run test:e2e"
 

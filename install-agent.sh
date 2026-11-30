@@ -61,6 +61,7 @@ TMP_DOWNLOAD_PATH=""
 TMP_TARGET_MANIFEST_PATH=""
 TMP_ENV_PATH=""
 TMP_SERVICE_PATH=""
+TMP_FILES=()
 BINARY_BACKUP_PATH=""
 ENV_BACKUP_PATH=""
 SERVICE_BACKUP_PATH=""
@@ -78,12 +79,48 @@ COMMIT_STARTED=0
 INSTALL_SUCCEEDED=0
 ROLLBACK_DONE=0
 INSTALL_DIR_CREATED=0
+INSTALL_DIR_MODIFIED=0
+INSTALL_DIR_ORIG_OWNER=""
+INSTALL_DIR_ORIG_MODE=""
+CHOWNED_STATE_FILES=()
+CHOWNED_STATE_OWNERS=()
 AGENT_PROCESSES_REMAIN=0
 
 remove_if_set() {
     local path="$1"
     if [[ -n "$path" ]]; then
         rm -f "$path"
+    fi
+}
+
+track_tmp_file() {
+    TMP_FILES+=("$1")
+}
+
+stat_owner() {
+    local path="$1"
+    stat -c '%u:%g' "$path" 2>/dev/null || stat -f '%u:%g' "$path" 2>/dev/null
+}
+
+stat_mode() {
+    local path="$1"
+    stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null
+}
+
+restore_install_dir_metadata() {
+    local i
+    for ((i = ${#CHOWNED_STATE_FILES[@]} - 1; i >= 0; i--)); do
+        if [[ -e "${CHOWNED_STATE_FILES[$i]}" && ! -L "${CHOWNED_STATE_FILES[$i]}" && -n "${CHOWNED_STATE_OWNERS[$i]}" ]]; then
+            chown "${CHOWNED_STATE_OWNERS[$i]}" "${CHOWNED_STATE_FILES[$i]}" >/dev/null 2>&1 || return 1
+        fi
+    done
+    if [[ "$INSTALL_DIR_CREATED" != "1" && "$INSTALL_DIR_MODIFIED" == "1" && -d "$INSTALL_DIR" ]]; then
+        if [[ -n "$INSTALL_DIR_ORIG_OWNER" ]]; then
+            chown "$INSTALL_DIR_ORIG_OWNER" "$INSTALL_DIR" >/dev/null 2>&1 || return 1
+        fi
+        if [[ -n "$INSTALL_DIR_ORIG_MODE" ]]; then
+            chmod "$INSTALL_DIR_ORIG_MODE" "$INSTALL_DIR" >/dev/null 2>&1 || return 1
+        fi
     fi
 }
 
@@ -116,6 +153,7 @@ rollback_installation() {
     restore_file "$BINARY_BACKUP_PATH" "$AGENT_PATH" "$HAD_BINARY" || failed=1
     restore_file "$ENV_BACKUP_PATH" "$ENV_FILE" "$HAD_ENV" || failed=1
     restore_file "$SERVICE_BACKUP_PATH" "$SERVICE_FILE" "$HAD_SERVICE" || failed=1
+    restore_install_dir_metadata || failed=1
     systemctl daemon-reload >/dev/null 2>&1 || failed=1
 
     if [[ "$WAS_ENABLED" == "1" ]]; then
@@ -146,12 +184,18 @@ cleanup() {
 
     if [[ "$COMMIT_STARTED" == "1" && "$INSTALL_SUCCEEDED" != "1" && "$ROLLBACK_DONE" != "1" ]]; then
         rollback_installation || status=1
+    elif [[ "$INSTALL_SUCCEEDED" != "1" && "$ROLLBACK_DONE" != "1" && "$INSTALL_DIR_CREATED" != "1" && "$INSTALL_DIR_MODIFIED" == "1" ]]; then
+        restore_install_dir_metadata || true
     fi
 
     remove_if_set "$TMP_DOWNLOAD_PATH"
     remove_if_set "$TMP_TARGET_MANIFEST_PATH"
     remove_if_set "$TMP_ENV_PATH"
     remove_if_set "$TMP_SERVICE_PATH"
+    local tmp_file
+    for tmp_file in "${TMP_FILES[@]+"${TMP_FILES[@]}"}"; do
+        remove_if_set "$tmp_file"
+    done
     if [[ "$COMMIT_STARTED" != "1" || "$INSTALL_SUCCEEDED" == "1" || "$ROLLBACK_DONE" == "1" ]]; then
         remove_if_set "$BINARY_BACKUP_PATH"
         remove_if_set "$ENV_BACKUP_PATH"
@@ -184,17 +228,63 @@ require_value() {
     fi
 }
 
+# Normalize before either installation or removal, and reject symlinked path
+# components rather than following them into another tree. review-2026-10-23 R01
+normalize_install_dir() {
+    local input="$1" component lexical="" normalized=""
+    local components
+    IFS='/' read -r -a components <<< "$input"
+    for component in "${components[@]}"; do
+        case "$component" in
+            ''|.) continue ;;
+            ..) lexical="${lexical%/*}"; continue ;;
+        esac
+        lexical="${lexical}/${component}"
+    done
+    lexical="${lexical:-/}"
+    case "$lexical" in
+        /home|/home/*|/root|/root/*)
+            log_err "安装目录不能位于受保护路径 /home 或 /root 下（与 systemd ProtectHome=true 冲突），请改用 /opt/wait 等路径: $lexical"
+            return 1
+            ;;
+    esac
+    for component in "${components[@]}"; do
+        case "$component" in
+            ''|.) continue ;;
+            ..) normalized="${normalized%/*}"; continue ;;
+        esac
+        normalized="${normalized}/${component}"
+        if [[ -L "$normalized" ]]; then
+            log_err "安装目录不能包含符号链接: $normalized"
+            return 1
+        fi
+    done
+    normalized="${normalized:-/}"
+    case "$normalized" in
+        / | /bin | /boot | /dev | /etc | /home | /lib | /lib32 | /lib64 | /media | /mnt | /opt | /proc | /root | /run | /sbin | /srv | /sys | /tmp | /usr | /usr/local | /var | /var/lib | /var/log)
+            log_err "拒绝整目录删除受保护路径: $normalized"
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$normalized"
+}
+
 validate_inputs() {
     if [[ "$RELEASE_REPO_URL" != https://* ]]; then
         log_err "Release 地址必须使用 HTTPS"
         return 1
     fi
-    if [[ "$INSTALL_DIR" != /* || "$INSTALL_DIR" == "/" || "$INSTALL_DIR" == *$'\n'* || "$INSTALL_DIR" == *$'\r'* ]]; then
+    if [[ "$INSTALL_DIR" != /* || "$INSTALL_DIR" == "/" ]]; then
         log_err "安装目录必须是安全的绝对路径"
         return 1
     fi
-    if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
-        log_err "服务名只能包含字母、数字、点、下划线、@ 和连字符"
+    if [[ "$INSTALL_DIR" == *'%'* || "$INSTALL_DIR" == *'"'* || "$INSTALL_DIR" == *"'"* || "$INSTALL_DIR" == *\\* || "$INSTALL_DIR" =~ [[:space:][:cntrl:]] ]]; then
+        log_err "安装目录不能包含空白字符、引号、反斜杠、% 或控制字符"
+        return 1
+    fi
+    INSTALL_DIR="$(normalize_install_dir "$INSTALL_DIR")" || return 1
+    if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ || "$SERVICE_NAME" == "." || "$SERVICE_NAME" == ".." || "$SERVICE_NAME" == *..* ]]; then
+        log_err "服务名只能包含字母、数字、点、下划线、@ 和连字符，且不能包含 .. 或空白/特殊字符"
         return 1
     fi
     if [[ "$ENDPOINT" == *$'\n'* || "$ENDPOINT" == *$'\r'* || "$TOKEN" == *$'\n'* || "$TOKEN" == *$'\r'* ]]; then
@@ -220,7 +310,7 @@ preflight() {
         log_err "仅支持 Linux"
         return 1
     fi
-    for command_name in curl openssl awk systemctl install tr cp mv sleep; do
+    for command_name in curl openssl awk systemctl install tr cp mv sleep find; do
         if ! command -v "$command_name" >/dev/null 2>&1; then
             log_err "缺少命令: $command_name"
             return 1
@@ -238,8 +328,8 @@ preflight() {
 
 ensure_agent_account() {
     if [[ "$INSTALLER_TEST_MODE" == "1" ]]; then
-        RUNTIME_USER="root"
-        RUNTIME_GROUP="root"
+        RUNTIME_USER="${WAIT_AGENT_INSTALLER_RUNTIME_USER:-root}"
+        RUNTIME_GROUP="${WAIT_AGENT_INSTALLER_RUNTIME_GROUP:-root}"
         return 0
     fi
     if id -u "$AGENT_USER" >/dev/null 2>&1; then
@@ -300,24 +390,14 @@ download_release_asset() {
 
 download_release_checksum_sidecar() {
     local binary_name="$1"
-    local checksum_path
-    checksum_path="$(mktemp)"
-    if ! download_release_asset "$(build_release_asset_url "${binary_name}.sha256")" "$checksum_path" 4096; then
-        rm -f "$checksum_path"
-        return 1
-    fi
-    printf '%s\n' "$checksum_path"
+    local checksum_path="$2"
+    download_release_asset "$(build_release_asset_url "${binary_name}.sha256")" "$checksum_path" 4096
 }
 
 download_release_signature_sidecar() {
     local binary_name="$1"
-    local signature_path
-    signature_path="$(mktemp)"
-    if ! download_release_asset "$(build_release_asset_url "${binary_name}.sig")" "$signature_path" 65536; then
-        rm -f "$signature_path"
-        return 1
-    fi
-    printf '%s\n' "$signature_path"
+    local signature_path="$2"
+    download_release_asset "$(build_release_asset_url "${binary_name}.sig")" "$signature_path" 65536
 }
 
 verify_release_signature() {
@@ -325,11 +405,15 @@ verify_release_signature() {
     local file_name="$2"
     local signature_path public_key_path
 
-    if ! signature_path="$(download_release_signature_sidecar "$file_name")"; then
+    signature_path="$(mktemp)"
+    track_tmp_file "$signature_path"
+    if ! download_release_signature_sidecar "$file_name" "$signature_path"; then
+        rm -f "$signature_path"
         log_err "无法下载 ${file_name}.sig，拒绝安装未签名二进制"
         return 1
     fi
     public_key_path="$(mktemp)"
+    track_tmp_file "$public_key_path"
     printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$public_key_path"
     if ! openssl dgst -sha256 -verify "$public_key_path" -signature "$signature_path" "$file_path" >/dev/null 2>&1; then
         rm -f "$signature_path" "$public_key_path"
@@ -412,6 +496,7 @@ download_and_select_release_target() {
     local selected_binary
 
     TMP_TARGET_MANIFEST_PATH="$(mktemp)"
+    track_tmp_file "$TMP_TARGET_MANIFEST_PATH"
     if ! download_release_asset "$(build_release_asset_url "$manifest_name")" "$TMP_TARGET_MANIFEST_PATH" 262144; then
         log_err "无法下载 ${manifest_name}，拒绝猜测发布资产名称"
         return 1
@@ -452,7 +537,10 @@ verify_downloaded_release_file() {
         return 0
     fi
 
-    if ! checksum_path="$(download_release_checksum_sidecar "$file_name")"; then
+    checksum_path="$(mktemp)"
+    track_tmp_file "$checksum_path"
+    if ! download_release_checksum_sidecar "$file_name" "$checksum_path"; then
+        rm -f "$checksum_path"
         log_err "无法下载 ${file_name}.sha256，拒绝安装"
         return 1
     fi
@@ -498,14 +586,16 @@ write_staged_service() {
     # 唯一落盘需求是自更新把 .prev/.pending_update/.update_state.json 写在二进制旁，
     # 因此 ProtectSystem=strict 下 ReadWritePaths 只放开安装目录。
     # 与主控 unit（install-wait.sh create_systemd_service）逐项对照的差异：
-    #   - 无 AmbientCapabilities：agent 不监听端口，不需要绑低端口能力；
+    #   - CAP_NET_RAW 仅用于 privileged ICMP，不授予绑低端口等其它能力。
+    #     AmbientCapabilities 也覆盖自更新后的普通 exec，不依赖二进制的
+    #     setcap 属性（替换文件会丢失该属性）。review-2026-10-23 R04
     #   - 额外收紧（主控 unit 没有的）：RestrictAddressFamilies、RestrictNamespaces、
     #     SystemCallArchitectures=native、MemoryDenyWriteExecute。
     #   - AF_NETLINK 必须保留：Go 标准库 net.Interfaces() 与 gopsutil
     #     net.Connections()（TCP/UDP 连接计数）在 Linux 上走 rtnetlink/inet_diag
     #     netlink 套接字（monitoring/unit/ip.go、monitoring/unit/net.go）。
     #   - MemoryDenyWriteExecute 对 Go 运行时是安全的：Go 不做运行时代码生成（无 JIT），
-    #     发布产物为 Go + musl cgo，不依赖 W+X 映射。
+    #     发布产物为纯 Go 静态二进制（CGO_ENABLED=0），不依赖 W+X 映射。
     #   - 旧指令在极老 systemd 上会被忽略并告警（unit 仍可运行），与主控 unit 的
     #     LockPersonality 等既有指令同样的兼容前提。
     cat > "$TMP_SERVICE_PATH" << EOF
@@ -515,14 +605,16 @@ After=network.target
 
 [Service]
 Type=simple
-EnvironmentFile=-$(quote_unit_value "$ENV_FILE")
+EnvironmentFile=-${ENV_FILE}
 ExecStart=$(quote_unit_value "$AGENT_PATH")
-WorkingDirectory=$(quote_unit_value "$INSTALL_DIR")
+WorkingDirectory=${INSTALL_DIR}
 Restart=always
 User=${RUNTIME_USER}
 Group=${RUNTIME_GROUP}
 UMask=0077
 NoNewPrivileges=true
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
@@ -601,6 +693,31 @@ wait_for_service_health() {
     return 1
 }
 
+chown_agent_runtime_files() {
+    local target orig_owner
+    chown "$RUNTIME_USER:$RUNTIME_GROUP" "$INSTALL_DIR" "$AGENT_PATH" || return 1
+    for target in \
+        "${INSTALL_DIR}/agent.prev" \
+        "${INSTALL_DIR}/agent.prev.tmp" \
+        "${INSTALL_DIR}/agent.restore.tmp" \
+        "${INSTALL_DIR}/agent.pending_update" \
+        "${INSTALL_DIR}/agent.update_state.json" \
+        "${INSTALL_DIR}/agent.update_state.json.tmp" \
+        "${INSTALL_DIR}/agent.failed_update.json" \
+        "${INSTALL_DIR}/agent.failed_update.json.tmp" \
+        "${INSTALL_DIR}/auto-discovery.json" \
+        "${INSTALL_DIR}/net_static.json" \
+        "${INSTALL_DIR}/.agent.new" \
+        "${INSTALL_DIR}/.agent.old"; do
+        if [[ -e "$target" && ! -L "$target" && "$target" != "$ENV_FILE" ]]; then
+            orig_owner="$(stat_owner "$target" || true)"
+            CHOWNED_STATE_FILES+=("$target")
+            CHOWNED_STATE_OWNERS+=("$orig_owner")
+            chown "$RUNTIME_USER:$RUNTIME_GROUP" "$target" || return 1
+        fi
+    done
+}
+
 commit_installation() {
     COMMIT_STARTED=1
     mv -f "$TMP_DOWNLOAD_PATH" "$AGENT_PATH" || return 1
@@ -611,7 +728,7 @@ commit_installation() {
     TMP_SERVICE_PATH=""
 
     if [[ "$RUNTIME_USER" != "root" ]]; then
-        chown "$RUNTIME_USER:$RUNTIME_GROUP" "$INSTALL_DIR" "$AGENT_PATH" || return 1
+        chown_agent_runtime_files || return 1
     fi
     systemctl daemon-reload || return 1
     systemctl enable "$SERVICE_UNIT" || return 1
@@ -639,16 +756,62 @@ wait_for_agent_stop() {
 }
 
 remove_install_tree() {
-    local dir="$1"
-    # INSTALL_DIR 来自命令行参数，整目录删除前加一层防呆：拒绝把顶层系统
-    # 目录本身当作安装目录删除（子目录不受影响，如 /opt/wait、/var/lib/wait2）。
-    case "$dir" in
-        / | /bin | /boot | /dev | /etc | /home | /lib | /lib32 | /lib64 | /media | /mnt | /opt | /proc | /root | /run | /sbin | /srv | /sys | /tmp | /usr | /var)
-            log_err "拒绝整目录删除受保护路径: $dir"
-            return 1
-            ;;
-    esac
+    local dir
+    dir="$(normalize_install_dir "$1")" || return 1
     rm -rf -- "$dir"
+}
+
+# Existing canonical installs have no marker file. Their root-managed unit must
+# identify this exact directory, binary, environment and service instance before
+# any stop/delete action. An absent installation stays idempotent; an unrelated
+# nonempty directory is never recursively removed. review-2026-10-23 R01
+validate_uninstall_ownership() {
+    local line entry name exec_match=0 work_match=0 env_match=0
+    if [[ -L "$SERVICE_FILE" || -L "$ENV_FILE" || -L "$AGENT_PATH" ]]; then
+        log_err "拒绝卸载包含符号链接的安装实例"
+        return 1
+    fi
+    if [[ ! -e "$SERVICE_FILE" ]]; then
+        if [[ ! -e "$INSTALL_DIR" ]]; then
+            return 0
+        fi
+        if [[ -d "$INSTALL_DIR" && -z "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+            return 0
+        fi
+        log_err "无法验证安装目录归属，保留目录与服务: $INSTALL_DIR"
+        return 1
+    fi
+    if [[ ! -f "$SERVICE_FILE" || ( -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ) ]]; then
+        log_err "安装目录或服务文件类型无效"
+        return 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            "ExecStart=$(quote_unit_value "$AGENT_PATH")"|"ExecStart=$(quote_unit_value "$AGENT_PATH") "*|"ExecStart=${AGENT_PATH}"|"ExecStart=${AGENT_PATH} "*) exec_match=1 ;;
+            "WorkingDirectory=$(quote_unit_value "$INSTALL_DIR")"|"WorkingDirectory=${INSTALL_DIR}") work_match=1 ;;
+            "EnvironmentFile=-$(quote_unit_value "$ENV_FILE")"|"EnvironmentFile=$(quote_unit_value "$ENV_FILE")"|"EnvironmentFile=-${ENV_FILE}"|"EnvironmentFile=${ENV_FILE}") env_match=1 ;;
+        esac
+    done < "$SERVICE_FILE"
+    if [[ "$exec_match" != "1" || "$work_match" != "1" || "$env_match" != "1" || ( -d "$INSTALL_DIR" && ! -f "$ENV_FILE" ) ]]; then
+        log_err "安装目录与服务实例不匹配，保留目录与服务: $INSTALL_DIR"
+        return 1
+    fi
+    # A matching unit does not make unrelated data in a shared tree disposable.
+    # Refuse the whole operation before stopping the service, preserving hub
+    # databases/custom files for the operator. review-2026-10-23 R01
+    for entry in "$INSTALL_DIR"/* "$INSTALL_DIR"/.[!.]* "$INSTALL_DIR"/..?*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        name="${entry##*/}"
+        if [[ ! -d "$entry" || -L "$entry" ]]; then
+            case "$name" in
+                agent|"${SERVICE_NAME}.env"|agent.prev|agent.prev.tmp|agent.restore.tmp|agent.pending_update|agent.update_state.json|agent.update_state.json.tmp|agent.failed_update.json|agent.failed_update.json.tmp|auto-discovery.json|.agent.new|.agent.old|net_static.json|install-agent.sh|install-agent.sh.sig|agent.rollback.*|"${SERVICE_NAME}.env.rollback."*|.agent.download.*|".${SERVICE_NAME}.env.new."*)
+                    continue
+                    ;;
+            esac
+        fi
+        log_err "安装目录包含非 Agent 文件，保留目录与服务: $entry"
+        return 1
+    done
 }
 
 remove_agent_account() {
@@ -706,42 +869,67 @@ clean_journal_logs() {
     fi
 }
 
+other_units_reference_agent_user() {
+    local unit_file
+    for unit_file in "${SYSTEMD_DIR}"/*.service; do
+        [[ -f "$unit_file" && ! -L "$unit_file" ]] || continue
+        if [[ "$unit_file" == "$SERVICE_FILE" ]]; then
+            continue
+        fi
+        if grep -Eq "^[[:space:]]*User=${AGENT_USER}[[:space:]]*$" "$unit_file" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 uninstall_agent() {
     AGENT_PATH="${INSTALL_DIR}/agent"
     SERVICE_FILE="${SYSTEMD_DIR}/${SERVICE_NAME}.service"
     ENV_FILE="${INSTALL_DIR}/${SERVICE_NAME}.env"
     SERVICE_UNIT="${SERVICE_NAME}.service"
     AGENT_PROCESSES_REMAIN=0
+    local has_other_instances=0
+    validate_uninstall_ownership || return 1
+    if other_units_reference_agent_user; then
+        has_other_instances=1
+    fi
 
     log_step "卸载 wait agent..."
     systemctl stop "$SERVICE_UNIT" >/dev/null 2>&1 || true
     systemctl disable "$SERVICE_UNIT" >/dev/null 2>&1 || true
-    if ! wait_for_agent_stop; then
-        AGENT_PROCESSES_REMAIN=1
-        log_err "仍有 agent 进程在运行，将继续清理文件，但不会删除服务账号"
+    if [[ "$has_other_instances" == "0" ]]; then
+        if ! wait_for_agent_stop; then
+            AGENT_PROCESSES_REMAIN=1
+            log_err "仍有 agent 进程在运行，将继续清理文件，但不会删除服务账号"
+        fi
     fi
 
     rm -f "$SERVICE_FILE"
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed "$SERVICE_UNIT" >/dev/null 2>&1 || true
 
-    # 整目录删除覆盖：二进制、env、自更新产物（.prev/.pending_update/.update_state.json）
-    # 以及落在安装目录的旧版 net_static.json。目录不存在时为幂等空操作。
+    # 整目录删除覆盖：二进制、env、自更新产物（.prev/.pending_update/.update_state.json/.failed_update.json）
+    # 以及落在安装目录的旧版 net_static.json 和 auto-discovery.json。目录不存在时为幂等空操作。
     if [[ -e "$INSTALL_DIR" ]] && ! remove_install_tree "$INSTALL_DIR"; then
         return 1
     fi
 
-    # 老版本部署残留（老 agent 的 netstatic 状态/配置目录，含 net_static.json）。
-    # 不存在时为幂等空操作；删除失败（如权限）只告警不中断，账号删除有独立返回值。
-    if [[ -e "$AGENT_DATA_DIR" ]]; then
-        rm -rf -- "$AGENT_DATA_DIR" 2>/dev/null || log_err "无法删除旧状态目录: $AGENT_DATA_DIR"
-    fi
-    if [[ -e "$LEGACY_ETC_DIR" ]]; then
-        rm -rf -- "$LEGACY_ETC_DIR" 2>/dev/null || log_err "无法删除旧配置目录: $LEGACY_ETC_DIR"
-    fi
+    if [[ "$has_other_instances" == "1" ]]; then
+        log_info "  检测到其他使用 ${AGENT_USER} 的 systemd 服务，保留全局旧目录与系统用户 ${AGENT_USER}"
+    else
+        # 老版本部署残留（老 agent 的 netstatic 状态/配置目录，含 net_static.json）。
+        # 不存在时为幂等空操作；删除失败（如权限）只告警不中断，账号删除有独立返回值。
+        if [[ -e "$AGENT_DATA_DIR" ]]; then
+            rm -rf -- "$AGENT_DATA_DIR" 2>/dev/null || log_err "无法删除旧状态目录: $AGENT_DATA_DIR"
+        fi
+        if [[ -e "$LEGACY_ETC_DIR" ]]; then
+            rm -rf -- "$LEGACY_ETC_DIR" 2>/dev/null || log_err "无法删除旧配置目录: $LEGACY_ETC_DIR"
+        fi
 
-    if ! remove_agent_account; then
-        return 1
+        if ! remove_agent_account; then
+            return 1
+        fi
     fi
     clean_journal_logs
 
@@ -818,8 +1006,12 @@ DOWNLOAD_URL="$(build_release_asset_url "$BINARY_NAME")"
 if [[ ! -d "$INSTALL_DIR" ]]; then
     mkdir -p "$INSTALL_DIR"
     INSTALL_DIR_CREATED=1
+else
+    INSTALL_DIR_ORIG_OWNER="$(stat_owner "$INSTALL_DIR" || true)"
+    INSTALL_DIR_ORIG_MODE="$(stat_mode "$INSTALL_DIR" || true)"
 fi
 chmod 700 "$INSTALL_DIR"
+INSTALL_DIR_MODIFIED=1
 
 log_step "下载并验证 agent 二进制..."
 TMP_DOWNLOAD_PATH="$(mktemp "${INSTALL_DIR}/.agent.download.XXXXXX")"

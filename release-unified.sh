@@ -385,7 +385,8 @@ validate_release_signing_key() {
 
 generate_dry_run_signing_key() {
   ensure_openssl_for_signing
-  TEMP_RELEASE_SIGNING_KEY="$(mktemp "${TMPDIR:-/tmp}/wait-release-signing.XXXXXX.pem")"
+  TEMP_RELEASE_SIGNING_KEY="$(mktemp "${TMPDIR:-/tmp}/wait-release-signing.XXXXXX")"
+  chmod 600 "${TEMP_RELEASE_SIGNING_KEY}"
   if ! openssl ecparam -name prime256v1 -genkey -noout -out "${TEMP_RELEASE_SIGNING_KEY}" >/dev/null 2>&1; then
     rm -f "${TEMP_RELEASE_SIGNING_KEY}"
     TEMP_RELEASE_SIGNING_KEY=""

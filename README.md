@@ -11,7 +11,6 @@ Wait Monitor 是一个轻量级自托管服务器监控系统。本仓库是公�
 - 实时监控：节点在线状态、CPU、内存、磁盘、网络流量。
 - 节点探针：Agent 通过长连接上报状态，支持 Linux 和 Windows 产物。
 - Web 管理面板：主控二进制内嵌前端，部署后直接访问浏览器管理。
-- 远程终端：通过管理面板连接节点终端。
 - 告警通知：离线、负载等事件通知。
 - 账户安全：登录、会话、2FA、OAuth SSO、审计日志。
 - 安装安全：安装脚本下载二进制后执行 SHA-256 校验与 pinned-key ECDSA 签名校验，任一校验失败都会拒绝安装。
@@ -149,8 +148,9 @@ Agent 安装脚本：
 | 变量 | 说明 |
 | --- | --- |
 | `WAIT_AGENT_RELEASE_REPO_URL` | Agent 二进制下载源，默认使用本仓库 release |
-| `WAIT_AGENT_SKIP_CHECKSUM` | （已弃用）设置为 `1` 跳过 SHA-256 完整性校验，不推荐，仅用于紧急排障。旧实现会连带跳过签名校验，现已拆分为独立变量。 |
-| `WAIT_AGENT_SKIP_SIGNATURE` | 设置为 `1` 跳过 ECDSA 签名校验，与 `WAIT_AGENT_SKIP_CHECKSUM` 独立。不推荐，仅用于紧急排障。 |
+| `WAIT_ALLOW_UNSAFE_SKIP` | 安全熔断开关：必须显式设为 `1` 后，`WAIT_AGENT_SKIP_CHECKSUM` 或 `WAIT_AGENT_SKIP_SIGNATURE` 才会生效，否则安装器拒绝跳过校验。 |
+| `WAIT_AGENT_SKIP_CHECKSUM` | （已弃用）设置为 `1` 且同时设置 `WAIT_ALLOW_UNSAFE_SKIP=1` 时跳过 SHA-256 完整性校验，不推荐，仅用于紧急排障。旧实现会连带跳过签名校验，现已拆分为独立变量。 |
+| `WAIT_AGENT_SKIP_SIGNATURE` | 设置为 `1` 且同时设置 `WAIT_ALLOW_UNSAFE_SKIP=1` 时跳过 ECDSA 签名校验，与 `WAIT_AGENT_SKIP_CHECKSUM` 独立。不推荐，仅用于紧急排障。 |
 | `WAIT_AGENT_JOURNAL_VACUUM_TIME` | （仅 `--uninstall`）设置后卸载会额外执行 `journalctl --vacuum-time=<值>` 清理整机 journald 日志；不设置时只 rotate。journald 无按 unit 清理能力，详见「卸载 Agent」。 |
 
 ## 常用运维命令
@@ -228,8 +228,9 @@ draft、逐资产下载复核，再公开整个闭包。任一步失败会删除
 
    | Secret | 说明 |
    | --- | --- |
-   | `WAIT_RELEASE_SIGNING_KEY_PEM` | 仅正式发布需要。ECDSA release 签名私钥 PEM 内容，必须匹配安装脚本内置公钥 |
-   | `RELEASE_GITHUB_TOKEN` | 用于 checkout 源码仓库并创建四个 GitHub Release（分布在三个仓库）的 token |
+   | `WAIT_RELEASE_SIGNING_KEY_PEM` | 仅正式发布需要（建议受 `release-signing` environment 保护）。ECDSA release 签名私钥 PEM 内容，必须匹配安装脚本内置公钥 |
+   | `RELEASE_READ_TOKEN` | 可选（推荐，最小权限）。仅用于 `build` job 读取源码仓库、tags 与 check-runs 的只读 PAT；未配置时回退到 `RELEASE_GITHUB_TOKEN` |
+   | `RELEASE_GITHUB_TOKEN` | 用于 `publish` job（受 `release-publish` environment 保护）创建四个 GitHub Release（分布在三个仓库）的 token |
 
    `RELEASE_GITHUB_TOKEN` 至少需要能读取 `wait-monitor`、`wait-agent`、前端仓库，并能对 `wait-monitor`、`wait-agent`、`wait-release` 创建 Release / 上传资产。Fine-grained PAT 推荐授予这些仓库的 `Contents: Read and write` 权限；classic PAT 可使用 `repo` scope。
 
@@ -252,7 +253,7 @@ nimeng1222/wait-release -> Actions -> Unified Release -> Run workflow
 | `main_version` / `agent_version` | 空 | 显式指定版本时使用，例如 `v0.1.35` |
 | `force_agent_release` | `false` | Agent 源码未变化时仍创建一个单调递增的新 Agent release |
 
-workflow 会固定使用 Node 22、Go 1.26.6 和已验证签名的 Zig 0.14.1；正式发布还要求三个所选源码 commit 都已有成功的 `test` check-run。构建完成后会验证 `SHA256SUMS.txt`、主控/Agent 二进制签名和远端 draft 资产，并把 unsigned/signed artifact 短期留档。
+workflow 会固定使用 Node 22、Go 1.26.11 和已验证签名的 Zig 0.14.1；正式发布还要求三个所选源码 commit 都已有成功的 `test` check-run。构建完成后会验证 `SHA256SUMS.txt`、主控/Agent 二进制签名和远端 draft 资产，并把 unsigned/signed artifact 短期留档。
 
 ## 安全说明
 

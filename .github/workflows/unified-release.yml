@@ -67,7 +67,11 @@ jobs:
           WEB_REF: ${{ inputs.web_ref }}
           MAIN_VERSION_INPUT: ${{ inputs.main_version }}
           AGENT_VERSION_INPUT: ${{ inputs.agent_version }}
-          RELEASE_GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          PUBLISH_RELEASES_INPUT: ${{ inputs.publish_releases }}
+          # Least-privilege token separation: build only requires read access
+          # (private checkouts, tags, check-runs); prefer a dedicated read-only
+          # PAT in RELEASE_READ_TOKEN, falling back to RELEASE_GITHUB_TOKEN.
+          RELEASE_READ_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           validate_ref() {
@@ -89,11 +93,11 @@ jobs:
           validate_ref WEB_REF "${WEB_REF}"
           validate_version MAIN_VERSION_INPUT "${MAIN_VERSION_INPUT}"
           validate_version AGENT_VERSION_INPUT "${AGENT_VERSION_INPUT}"
-          if [ -z "${RELEASE_GITHUB_TOKEN}" ]; then
-            echo "Missing secret RELEASE_GITHUB_TOKEN" >&2
+          if [ -z "${RELEASE_READ_TOKEN}" ]; then
+            echo "Missing secret RELEASE_READ_TOKEN (or fallback RELEASE_GITHUB_TOKEN)" >&2
             exit 1
           fi
-          if [ "${{ inputs.publish_releases }}" = "true" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+          if [ "${PUBLISH_RELEASES_INPUT}" = "true" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             echo "Publishing is allowed only when this workflow runs from wait-release/main" >&2
             exit 1
           fi
@@ -109,7 +113,8 @@ jobs:
         with:
           repository: nimeng1222/wait-monitor
           ref: ${{ inputs.main_ref }}
-          token: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          # Prefer read-only RELEASE_READ_TOKEN in build; write token stays in publish job.
+          token: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
           path: wait-main
           fetch-depth: 0
           persist-credentials: false
@@ -119,7 +124,7 @@ jobs:
         with:
           repository: nimeng1222/wait-agent
           ref: ${{ inputs.agent_ref }}
-          token: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
           path: wait-agent-main
           fetch-depth: 0
           persist-credentials: false
@@ -129,7 +134,7 @@ jobs:
         with:
           repository: nimeng1222/wait-web-next
           ref: ${{ inputs.web_ref }}
-          token: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
           path: wait-web-next
           fetch-depth: 0
           persist-credentials: false
@@ -140,14 +145,14 @@ jobs:
       - name: Require protected CI for selected commits
         if: inputs.publish_releases
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           require_test_check() {
             local repo="$1" checkout_dir="$2" sha
             sha="$(git -C "${checkout_dir}" rev-parse HEAD)"
             local passed
-            passed="$(gh api "repos/${repo}/commits/${sha}/check-runs" --jq '[.check_runs[] | select(.name == "test" and .status == "completed" and .conclusion == "success")] | length')"
+            passed="$(gh api --paginate "repos/${repo}/commits/${sha}/check-runs?per_page=100" --jq '.check_runs[] | select(.name == "test" and .status == "completed" and .conclusion == "success") | .id' | wc -l | tr -d ' ')"
             if [ "${passed}" -lt 1 ]; then
               echo "${repo}@${sha} has no successful protected test check-run" >&2
               exit 1
@@ -159,7 +164,7 @@ jobs:
 
       - name: Resolve release versions
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
           MAIN_VERSION_INPUT: ${{ inputs.main_version }}
           AGENT_VERSION_INPUT: ${{ inputs.agent_version }}
         run: |
@@ -175,9 +180,14 @@ jobs:
       - name: Resolve and validate release plan
         run: |
           set -euo pipefail
-          agent_commit="$(git -C wait-agent-main rev-parse HEAD)"
-          current_agent_commit="$(git -C wait-agent-main rev-list -n 1 "v${CURRENT_AGENT_VERSION}")"
+          # CURRENT_MAIN_VERSION / CURRENT_AGENT_VERSION come from GITHUB_ENV (previous step);
+          # FORCE_AGENT_RELEASE comes from job-level env.
+          # shellcheck disable=SC1091,SC2153
           source wait-release/release-version-plan.sh
+          agent_commit="$(git -C wait-agent-main rev-parse HEAD)"
+          # shellcheck disable=SC2153
+          current_agent_commit="$(git -C wait-agent-main rev-list -n 1 "v${CURRENT_AGENT_VERSION}")"
+          # shellcheck disable=SC2153
           resolve_release_version_plan \
             "${CURRENT_MAIN_VERSION}" \
             "${CURRENT_AGENT_VERSION}" \
@@ -213,7 +223,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.11"
           cache-dependency-path: |
             wait-main/go.sum
             wait-agent-main/go.sum
@@ -243,6 +253,8 @@ jobs:
           set -euo pipefail
           # review-2026-08-17 P2-32: first install, upgrade, credential rotation, and rollback.
           bash wait-release/tests/install-agent-smoke.sh
+          bash wait-release/tests/install-wait-smoke.sh
+          bash wait-release/release-version-plan-test.sh
           (cd wait-main && go test -race ./... && go vet ./... && go install golang.org/x/vuln/cmd/govulncheck@v1.6.0 && "$(go env GOPATH)/bin/govulncheck" ./...)
           (cd wait-agent-main && go test -race ./... && go vet ./... && go install golang.org/x/vuln/cmd/govulncheck@v1.6.0 && "$(go env GOPATH)/bin/govulncheck" ./...)
           npm ci --prefix wait-web-next
@@ -280,6 +292,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release-signing
     permissions:
       contents: read
     steps:
@@ -310,6 +323,16 @@ jobs:
               exit 1
             fi
           done < <(find "${out_dir}" -type f -print0)
+          if [ ! -f "${out_dir}/wait-agent-version.txt" ] || [ ! -f "${out_dir}/PROVENANCE.json" ]; then
+            echo "Unsigned artifact is missing wait-agent-version.txt or PROVENANCE.json" >&2
+            exit 1
+          fi
+          provenance_agent_version="$(jq -er '.versions.wait_agent' "${out_dir}/PROVENANCE.json")"
+          pointer_agent_version="$(tr -d '\r\n' < "${out_dir}/wait-agent-version.txt")"
+          if [ "${pointer_agent_version}" != "${provenance_agent_version}" ]; then
+            echo "wait-agent-version.txt (${pointer_agent_version}) does not match PROVENANCE.json .versions.wait_agent (${provenance_agent_version})" >&2
+            exit 1
+          fi
           umask 077
           if [ "${PUBLISH_RELEASES}" = "1" ]; then
             if [ -z "${WAIT_RELEASE_SIGNING_KEY_PEM}" ]; then
@@ -420,6 +443,7 @@ jobs:
     needs: sign
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: release-publish
     permissions:
       contents: write
     steps:

@@ -33,11 +33,24 @@ RUNTIME_USER="root"
 RUNTIME_GROUP="root"
 SERVICE_DATA_DIR="${INSTALL_DIR}/data"
 TMP_DOWNLOAD_PATH=""
+TMP_FILES=()
+TMP_DIRS=()
 
 cleanup() {
     if [ -n "$TMP_DOWNLOAD_PATH" ] && [ -f "$TMP_DOWNLOAD_PATH" ]; then
         rm -f "$TMP_DOWNLOAD_PATH"
     fi
+    local tmp_path
+    for tmp_path in "${TMP_FILES[@]+"${TMP_FILES[@]}"}"; do
+        if [ -n "$tmp_path" ] && [ -f "$tmp_path" ]; then
+            rm -f "$tmp_path"
+        fi
+    done
+    for tmp_path in "${TMP_DIRS[@]+"${TMP_DIRS[@]}"}"; do
+        if [ -n "$tmp_path" ] && [ -d "$tmp_path" ]; then
+            rm -rf "$tmp_path"
+        fi
+    done
 }
 trap cleanup EXIT
 
@@ -102,7 +115,10 @@ build_download_url() {
 download_release_asset() {
     local url="$1"
     local output_path="$2"
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$output_path" "$url"
+    local max_bytes="${3:-209715200}"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout 15 --max-time 300 --max-filesize "$max_bytes" \
+        -fL -o "$output_path" "$url"
 }
 
 sha256_file() {
@@ -125,48 +141,58 @@ sha256_file() {
 
 download_release_checksums() {
     local checksum_url
-    local checksums_path
+    local checksums_path="$1"
     checksum_url="$(build_download_url "SHA256SUMS.txt")"
-    checksums_path="$(mktemp)"
-    if ! download_release_asset "$checksum_url" "$checksums_path"; then
-        rm -f "$checksums_path"
-        return 1
-    fi
-    printf '%s\n' "$checksums_path"
+    download_release_asset "$checksum_url" "$checksums_path" 262144
 }
 
 download_release_signature_sidecar() {
     local file_name="$1"
+    local signature_path="$2"
     local signature_url
-    local signature_path
     signature_url="$(build_download_url "${file_name}.sig")"
-    signature_path="$(mktemp)"
-    if ! download_release_asset "$signature_url" "$signature_path"; then
-        rm -f "$signature_path"
+    download_release_asset "$signature_url" "$signature_path" 65536
+}
+
+verify_file_with_local_signature() {
+    local file_path="$1"
+    local signature_path="$2"
+    local label="$3"
+    local public_key_path
+
+    if [ ! -f "$signature_path" ] || [ -L "$signature_path" ]; then
+        err "缺少有效签名文件: ${signature_path}"
         return 1
     fi
-    printf '%s\n' "$signature_path"
+    public_key_path="$(mktemp)"
+    TMP_FILES+=("$public_key_path")
+    printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$public_key_path"
+    if ! openssl dgst -sha256 -verify "$public_key_path" -signature "$signature_path" "$file_path" >/dev/null 2>&1; then
+        rm -f "$public_key_path"
+        err "签名校验失败: ${label}"
+        return 1
+    fi
+    rm -f "$public_key_path"
+    ok "ECDSA 签名校验通过"
 }
 
 verify_release_signature() {
     local file_path="$1"
     local file_name="$2"
     local signature_path
-    local public_key_path
 
-    if ! signature_path="$(download_release_signature_sidecar "$file_name")"; then
+    signature_path="$(mktemp)"
+    TMP_FILES+=("$signature_path")
+    if ! download_release_signature_sidecar "$file_name" "$signature_path"; then
+        rm -f "$signature_path"
         err "无法下载 ${file_name}.sig，拒绝安装未签名二进制"
         return 1
     fi
-    public_key_path="$(mktemp)"
-    printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$public_key_path"
-    if ! openssl dgst -sha256 -verify "$public_key_path" -signature "$signature_path" "$file_path" >/dev/null 2>&1; then
-        rm -f "$signature_path" "$public_key_path"
-        err "签名校验失败: ${file_name}"
+    if ! verify_file_with_local_signature "$file_path" "$signature_path" "$file_name"; then
+        rm -f "$signature_path"
         return 1
     fi
-    rm -f "$signature_path" "$public_key_path"
-    ok "ECDSA 签名校验通过"
+    rm -f "$signature_path"
 }
 
 expected_release_checksum() {
@@ -182,7 +208,10 @@ verify_downloaded_release_file() {
     local expected_hash
     local actual_hash
 
-    if ! checksums_path="$(download_release_checksums)"; then
+    checksums_path="$(mktemp)"
+    TMP_FILES+=("$checksums_path")
+    if ! download_release_checksums "$checksums_path"; then
+        rm -f "$checksums_path"
         err "无法下载 SHA256SUMS.txt，拒绝安装未校验二进制"
         return 1
     fi
@@ -244,15 +273,32 @@ restore_backup_verified() {
 
 verify_binary_compatible() {
     local binary_path="$1"
-    local verify_output
+    local verify_output=""
     local verify_status=0
     local verify_dir
     verify_dir="$(mktemp -d "${INSTALL_DIR}/wait.verify.XXXXXX" 2>/dev/null || mktemp -d)"
+    TMP_DIRS+=("$verify_dir")
     if command -v timeout >/dev/null 2>&1; then
         verify_output="$(cd "$verify_dir" && WAIT_DB_FILE="${verify_dir}/wait.db" timeout 8s "$binary_path" server -l 127.0.0.1:0 2>&1)" || verify_status=$?
     else
-        verify_output="$(cd "$verify_dir" && WAIT_DB_FILE="${verify_dir}/wait.db" "$binary_path" server -l 127.0.0.1:0 2>&1 & pid=$!; sleep 8; kill "$pid" >/dev/null 2>&1 || true; wait "$pid" 2>/dev/null || true)"
-        verify_status=124
+        local out_file="${verify_dir}/verify.log"
+        local pid waited=0
+        (cd "$verify_dir" && WAIT_DB_FILE="${verify_dir}/wait.db" "$binary_path" server -l 127.0.0.1:0 >"$out_file" 2>&1) &
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 8 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" >/dev/null 2>&1 || true
+            wait "$pid" 2>/dev/null || true
+            verify_status=124
+        else
+            wait "$pid" || verify_status=$?
+        fi
+        if [ -f "$out_file" ]; then
+            verify_output="$(cat "$out_file")"
+        fi
     fi
     rm -rf "$verify_dir"
     if echo "$verify_output" | grep -qi "CGO_ENABLED\|go-sqlite3\|requires cgo\|sqlite3.*cgo"; then
@@ -298,7 +344,7 @@ select_runtime_identity() {
     # needs_net_bind_capability），跟本机有没有 setcap 这个命令完全无关 —— 而最小化
     # 镜像通常不带 libcap 工具，于是这些机器白白继续以 root 跑，拿不到 P0-7 的收益。
     RUNTIME_USER="$SERVICE_USER"
-    RUNTIME_GROUP="$SERVICE_GROUP"
+    RUNTIME_GROUP="$(id -gn "$RUNTIME_USER" 2>/dev/null || printf '%s' "$SERVICE_GROUP")"
 }
 
 prepare_runtime_paths() {
@@ -327,6 +373,15 @@ current_service_user() {
         return
     fi
     sed -n 's/^User=//p' "$service_file" | head -n 1
+}
+
+current_service_group() {
+    local service_file
+    service_file="$(current_service_file)"
+    if [ ! -f "$service_file" ]; then
+        return
+    fi
+    sed -n 's/^Group=//p' "$service_file" | head -n 1
 }
 
 current_service_port() {
@@ -458,7 +513,8 @@ install_default() {
 install_custom() {
     echo
     while true; do
-        read -r -p "  ${CYAN}请输入监听端口${NC} [1-65535]: " input_port
+        printf '  %b请输入监听端口%b [1-65535]: ' "$CYAN" "$NC"
+        read -r input_port
         if [[ "$input_port" =~ ^[0-9]+$ ]] && (( input_port >= 1 && input_port <= 65535 )); then
             LISTEN_PORT="$input_port"
             break
@@ -551,10 +607,12 @@ _do_install() {
         step "获取初始密码..."
         sleep 5
         local credential_file="${DATA_DIR}/data/initial-admin-credentials.json"
-        local username
-        local password
-        username=$(sed -n 's/.*"username":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
-        password=$(sed -n 's/.*"password":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
+        local username=""
+        local password=""
+        if [ -f "$credential_file" ]; then
+            username=$(sed -n 's/.*"username":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1 || true)
+            password=$(sed -n 's/.*"password":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1 || true)
+        fi
         if [ -z "$password" ]; then
             warn "未能读取初始凭据文件，请检查 ${credential_file}"
         fi
@@ -668,7 +726,10 @@ show_access_info() {
     local port=${3:-$DEFAULT_PORT}
     local credential_file=$4
     local ip
-    ip=$(hostname -I | awk '{print $1}')
+    ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    if [ -z "$ip" ]; then
+        ip="<your-server-ip>"
+    fi
 
     echo
     divider
@@ -765,9 +826,11 @@ upgrade_wait() {
     local current_port
     local current_working_directory
     local configured_user
+    local configured_group
     current_port="$(current_service_port)"
     current_working_directory="$(current_service_working_directory)"
     configured_user="$(current_service_user)"
+    configured_group="$(current_service_group)"
     if [ -z "$current_port" ]; then
         current_port="$DEFAULT_PORT"
     fi
@@ -777,7 +840,11 @@ upgrade_wait() {
     if [ -n "$configured_user" ] && [ "$configured_user" != "root" ]; then
         ensure_service_account || warn "未能确认专用服务账号存在，将保留当前服务文件配置"
         RUNTIME_USER="$configured_user"
-        RUNTIME_GROUP="$configured_user"
+        if [ -n "$configured_group" ]; then
+            RUNTIME_GROUP="$configured_group"
+        else
+            RUNTIME_GROUP="$(id -gn "$RUNTIME_USER" 2>/dev/null || printf '%s' "$RUNTIME_USER")"
+        fi
     else
         RUNTIME_USER="root"
         RUNTIME_GROUP="root"
@@ -872,7 +939,8 @@ uninstall_wait() {
         return 0
     fi
 
-    read -r -p "  ${RED}确认删除 wait-monitor？${NC} (Y/n): " confirm
+    printf '  %b确认删除 wait-monitor？%b (Y/n): ' "$RED" "$NC"
+    read -r confirm
     if [[ $confirm =~ ^[Nn]$ ]]; then
         info "  已取消"
         echo
@@ -880,8 +948,8 @@ uninstall_wait() {
     fi
 
     if check_systemd; then
-        systemctl stop ${SERVICE_NAME}.service >/dev/null 2>&1
-        systemctl disable ${SERVICE_NAME}.service >/dev/null 2>&1
+        systemctl stop "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+        systemctl disable "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
         rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
         rm -f "$(systemd_security_dropin_path)"
         rmdir "/etc/systemd/system/${SERVICE_NAME}.service.d" 2>/dev/null || true
@@ -905,7 +973,7 @@ show_status() {
     if ! check_systemd; then err "未检测到 systemd"; return; fi
     step "wait-monitor 服务状态:"
     echo
-    systemctl status ${SERVICE_NAME}.service --no-pager -l
+    systemctl status "${SERVICE_NAME}.service" --no-pager -l || true
 }
 
 show_logs() {
@@ -941,39 +1009,122 @@ stop_service() {
 # unit、安装目录整体、老版本残留的状态/配置目录、系统用户 wait-agent，并 rotate
 # journald 日志）。本脚本不维护第二份卸载实现。
 #
-# 旧的內嵌清理逻辑已删：它遍历历史服务名列表、OpenRC、launchd 并散落 rm -rf，
-# 清理面弱于 canonical，与"唯一入口"矛盾。其中：
-#   - OpenRC/launchd 分支无人可达：canonical 安装器只装 systemd unit，
-#     wait-agent-main 从未提供 launchd/OpenRC 安装路径；
-#   - $HOME/.wait 是死代码：agent 从未使用该目录。
-# 节点上通常不会留下安装脚本（canonical 安装器只落盘二进制/env/unit），所以默认
-# 走"指引下载 canonical 脚本"路径；本地找到脚本时直接代为执行。自定义安装目录的
-# 机器可用 WAIT_AGENT_INSTALLER 指向对应脚本。
-# review-2026-10-05
-DEFAULT_AGENT_INSTALLER_PATH="/opt/wait/install-agent.sh"
+# 安全边界（P0-2）：严禁直接执行 /opt/wait/install-agent.sh 等位于非特权 wait-agent
+# 可写目录中的未验签脚本（否则被攻陷的 wait-agent 可提权为 root）。
+#   - 默认路径：下载 install-agent.sh 与 install-agent.sh.sig 到 0700 临时目录，
+#     使用内置 RELEASE_PUBKEY_PEM 完成 ECDSA P-256 验签后再以 root 执行。
+#   - 显式覆盖 WAIT_AGENT_INSTALLER：强制校验目标为 root(uid=0) 所有、非符号链接、
+#     非组/全局可写的常规文件，且同路径 .sig 验签通过，否则一律拒绝。
+# review-2026-10-05 / P0-2
+
+VERIFIED_AGENT_INSTALLER=""
+
+file_uid() {
+    stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1" 2>/dev/null
+}
+
+file_perm_octal() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
+}
+
+verify_local_agent_installer() {
+    local installer="$1"
+    local owner_uid perm
+
+    if [ -L "$installer" ] || [ ! -f "$installer" ]; then
+        err "拒绝执行：WAIT_AGENT_INSTALLER 必须是常规非符号链接文件: $installer"
+        return 1
+    fi
+    owner_uid="$(file_uid "$installer" || true)"
+    if [ "$owner_uid" != "0" ]; then
+        err "拒绝执行：WAIT_AGENT_INSTALLER 必须由 root (uid 0) 所有（当前 uid=${owner_uid:-unknown}）: $installer"
+        return 1
+    fi
+    perm="$(file_perm_octal "$installer" || true)"
+    if [[ ! "$perm" =~ ^[0-7]{3,4}$ ]] || (( (8#${perm} & 022) != 0 )); then
+        err "拒绝执行：WAIT_AGENT_INSTALLER 不得对组或其他用户可写（当前权限=${perm:-unknown}）: $installer"
+        return 1
+    fi
+    if ! verify_file_with_local_signature "$installer" "${installer}.sig" "$installer"; then
+        err "拒绝执行未通过 ECDSA 签名校验的本地卸载脚本: $installer"
+        return 1
+    fi
+}
+
+download_verified_agent_installer() {
+    local old_umask tmp_dir tmp_installer tmp_sig
+    local installer_url sig_url
+
+    VERIFIED_AGENT_INSTALLER=""
+    old_umask="$(umask)"
+    umask 077
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/wait-agent-uninstall.XXXXXX")"
+    umask "$old_umask"
+    chmod 700 "$tmp_dir"
+    TMP_DIRS+=("$tmp_dir")
+
+    tmp_installer="${tmp_dir}/install-agent.sh"
+    tmp_sig="${tmp_dir}/install-agent.sh.sig"
+    installer_url="$(build_download_url "install-agent.sh")"
+    sig_url="$(build_download_url "install-agent.sh.sig")"
+
+    step "下载并验证 canonical 卸载脚本 (install-agent.sh)..."
+    if ! download_release_asset "$installer_url" "$tmp_installer" 1048576; then
+        err "无法下载 install-agent.sh"
+        return 1
+    fi
+    if ! download_release_asset "$sig_url" "$tmp_sig" 65536; then
+        err "无法下载 install-agent.sh.sig"
+        return 1
+    fi
+    if ! verify_file_with_local_signature "$tmp_installer" "$tmp_sig" "install-agent.sh"; then
+        return 1
+    fi
+    VERIFIED_AGENT_INSTALLER="$tmp_installer"
+}
+
+show_manual_agent_uninstall_instructions() {
+    local installer_url sig_url pubkey_url
+    installer_url="$(build_download_url "install-agent.sh")"
+    sig_url="$(build_download_url "install-agent.sh.sig")"
+    pubkey_url="$(build_download_url "RELEASE_PUBKEY.pem")"
+    warn "自动下载或验签 canonical 卸载脚本失败"
+    info "  请手动下载并完成 ECDSA 签名校验后再执行无痕卸载："
+    info "    ${CYAN}curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o install-agent.sh \\${NC}"
+    info "        ${CYAN}${installer_url}${NC}"
+    info "    ${CYAN}curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o install-agent.sh.sig \\${NC}"
+    info "        ${CYAN}${sig_url}${NC}"
+    info "    ${CYAN}curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o RELEASE_PUBKEY.pem \\${NC}"
+    info "        ${CYAN}${pubkey_url}${NC}"
+    info "    ${CYAN}openssl dgst -sha256 -verify RELEASE_PUBKEY.pem -signature install-agent.sh.sig install-agent.sh${NC}"
+    info "    ${CYAN}sudo bash install-agent.sh --uninstall${NC}"
+    info "  安装时用过自定义参数的，卸载须保持一致：${CYAN}--install-dir <DIR> --install-service-name <NAME>${NC}"
+    echo
+}
 
 uninstall_agent() {
     echo
     step "卸载 wait-agent（无痕卸载：删除服务/用户/数据/日志）"
     echo
 
-    local installer="${WAIT_AGENT_INSTALLER:-$DEFAULT_AGENT_INSTALLER_PATH}"
-    if [ -f "$installer" ]; then
-        step "使用节点上的 canonical 卸载入口: $installer"
+    if [ -n "${WAIT_AGENT_INSTALLER:-}" ]; then
+        local installer="$WAIT_AGENT_INSTALLER"
+        if ! verify_local_agent_installer "$installer"; then
+            return 1
+        fi
+        step "使用已验签的本地 canonical 卸载入口: $installer"
         bash "$installer" --uninstall
         return
     fi
 
-    local installer_url
-    installer_url="$(build_download_url "install-agent.sh")"
-    warn "节点上未找到 canonical 安装脚本: $installer"
-    info "  请下载 canonical 脚本执行无痕卸载："
-    info "    ${CYAN}curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o install-agent.sh \\${NC}"
-    info "        ${CYAN}${installer_url}${NC}"
-    info "    ${CYAN}sudo bash install-agent.sh --uninstall${NC}"
-    info "  安装时用过自定义参数的，卸载须保持一致：${CYAN}--install-dir <DIR> --install-service-name <NAME>${NC}"
-    echo
-    return 1
+    install_dependencies
+    if ! download_verified_agent_installer; then
+        show_manual_agent_uninstall_instructions
+        return 1
+    fi
+    local tmp_installer="$VERIFIED_AGENT_INSTALLER"
+    step "使用已验签的 canonical 卸载入口执行卸载..."
+    bash "$tmp_installer" --uninstall
 }
 
 # ── Main menu ──────────────────────────────────────────────
@@ -1011,5 +1162,7 @@ main_menu() {
 }
 
 # ── Entry ──────────────────────────────────────────────────
-check_root
-main_menu
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+    check_root
+    main_menu
+fi
