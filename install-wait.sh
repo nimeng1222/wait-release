@@ -14,15 +14,21 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 # ── Global variables ───────────────────────────────────────
-INSTALL_DIR="/opt/wait-monitor"
+# [S-H2] Keep the root-owned executable (/usr/local/bin/wait-monitor, 0755)
+# completely outside the wait-monitor-writable state directory (/opt/wait-monitor,
+# 0750) so a compromised service process cannot overwrite its own binary or plant
+# symlinks for root to follow during upgrades.
+BINARY_DIR="/usr/local/bin"
+BINARY_PATH="${BINARY_DIR}/wait-monitor"
 DATA_DIR="/opt/wait-monitor"
+LEGACY_BINARY_PATH="${DATA_DIR}/wait-monitor"
 SERVICE_NAME="wait-monitor"
-BINARY_PATH="$INSTALL_DIR/wait-monitor"
 DEFAULT_PORT="25774"
 LISTEN_PORT=""
 DEFAULT_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/releases"
 RELEASE_REPO_URL="${WAIT_MAIN_RELEASE_REPO_URL:-$DEFAULT_RELEASE_REPO_URL}"
 RELEASE_VERSION="${WAIT_MAIN_RELEASE_VERSION:-}"
+RELEASE_PUBKEY_DER_SHA256="fd23f7753c6f9865adaeed9178ed222fbf1f6e173d89334783dcacb4915c3166"
 RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE29f9FZIEMzvfTiaJGd6zPgpOZnIL
 jndWyXnh3jM+TWNVvBarlcPGAEDxmIQAAYel8QIDJgzIs7xSKE9oLtvmmg==
@@ -31,7 +37,7 @@ SERVICE_USER="wait-monitor"
 SERVICE_GROUP="wait-monitor"
 RUNTIME_USER="root"
 RUNTIME_GROUP="root"
-SERVICE_DATA_DIR="${INSTALL_DIR}/data"
+SERVICE_DATA_DIR="${DATA_DIR}/data"
 TMP_DOWNLOAD_PATH=""
 TMP_FILES=()
 TMP_DIRS=()
@@ -54,12 +60,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ -n "$RELEASE_VERSION" ]; then
-    RELEASE_LABEL="$RELEASE_VERSION"
-else
-    RELEASE_LABEL="latest"
-fi
-
 # ── Logging helpers ────────────────────────────────────────
 info()    { echo -e "${NC}$1${NC}"; }
 ok()      { echo -e "${GREEN}  ✓  $1${NC}"; }
@@ -67,6 +67,50 @@ warn()    { echo -e "${YELLOW}  ⚠  $1${NC}"; }
 err()     { echo -e "${RED}  ✗  $1${NC}" >&2; }
 step()    { echo -e "${CYAN}${BOLD}▸${NC} ${BOLD}$1${NC}"; }
 divider() { echo -e "${CYAN}──────────────────────────────────────────────────────${NC}"; }
+
+# ── Startup config validation ([S-M2]) ─────────────────────
+validate_release_config() {
+    if [[ ! "$RELEASE_REPO_URL" =~ ^https://[A-Za-z0-9._/-]+$ ]]; then
+        err "WAIT_MAIN_RELEASE_REPO_URL 格式无效（仅允许 https://[A-Za-z0-9._/-]+）: ${RELEASE_REPO_URL}"
+        return 1
+    fi
+    RELEASE_REPO_URL="${RELEASE_REPO_URL%/}"
+    if [ -n "$RELEASE_VERSION" ] && [[ ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        err "WAIT_MAIN_RELEASE_VERSION 格式无效（需为空或 vX.Y.Z）: ${RELEASE_VERSION}"
+        return 1
+    fi
+}
+
+validate_release_config
+
+if [ -n "$RELEASE_VERSION" ]; then
+    RELEASE_LABEL="$RELEASE_VERSION"
+else
+    RELEASE_LABEL="latest"
+fi
+
+make_private_temp_dir() {
+    local prefix="${1:-wait-monitor}"
+    local old_umask dir
+    old_umask="$(umask)"
+    umask 077
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX")"
+    umask "$old_umask"
+    if command -v chmod >/dev/null 2>&1; then
+        chmod 700 "$dir"
+    fi
+    printf '%s\n' "$dir"
+}
+
+make_private_temp_file() {
+    local prefix="${1:-wait-monitor}"
+    local old_umask path
+    old_umask="$(umask)"
+    umask 077
+    path="$(mktemp "${TMPDIR:-/tmp}/${prefix}.XXXXXX")"
+    umask "$old_umask"
+    printf '%s\n' "$path"
+}
 
 # ── Spinner for long-running tasks ─────────────────────────
 spinner() {
@@ -164,7 +208,7 @@ verify_file_with_local_signature() {
         err "缺少有效签名文件: ${signature_path}"
         return 1
     fi
-    public_key_path="$(mktemp)"
+    public_key_path="$(make_private_temp_file "wait-pubkey")"
     TMP_FILES+=("$public_key_path")
     printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$public_key_path"
     if ! openssl dgst -sha256 -verify "$public_key_path" -signature "$signature_path" "$file_path" >/dev/null 2>&1; then
@@ -173,7 +217,7 @@ verify_file_with_local_signature() {
         return 1
     fi
     rm -f "$public_key_path"
-    ok "ECDSA 签名校验通过"
+    ok "ECDSA 签名校验通过 (${label})"
 }
 
 verify_release_signature() {
@@ -181,7 +225,7 @@ verify_release_signature() {
     local file_name="$2"
     local signature_path
 
-    signature_path="$(mktemp)"
+    signature_path="$(make_private_temp_file "wait-sig")"
     TMP_FILES+=("$signature_path")
     if ! download_release_signature_sidecar "$file_name" "$signature_path"; then
         rm -f "$signature_path"
@@ -201,28 +245,48 @@ expected_release_checksum() {
     awk -v bare="$file_name" -v wait_main_path="wait-main/${file_name}" '$2 == bare || $2 == wait_main_path { print $1; exit }' "$checksums_path"
 }
 
+# [S-H3] Always authenticate SHA256SUMS.txt via SHA256SUMS.txt.sig against the
+# pinned embedded ECDSA public key BEFORE trusting any digest listed inside it,
+# and also verify the binary's own detached .sig and SHA-256 digest.
 verify_downloaded_release_file() {
     local file_path="$1"
     local file_name="$2"
-    local checksums_path
+    local meta_dir checksums_path checksums_sig_path
     local expected_hash
     local actual_hash
 
-    checksums_path="$(mktemp)"
-    TMP_FILES+=("$checksums_path")
+    meta_dir="$(make_private_temp_dir "wait-checksums")"
+    TMP_DIRS+=("$meta_dir")
+    checksums_path="${meta_dir}/SHA256SUMS.txt"
+    checksums_sig_path="${meta_dir}/SHA256SUMS.txt.sig"
+
     if ! download_release_checksums "$checksums_path"; then
-        rm -f "$checksums_path"
+        rm -rf "$meta_dir"
         err "无法下载 SHA256SUMS.txt，拒绝安装未校验二进制"
+        return 1
+    fi
+    if ! download_release_signature_sidecar "SHA256SUMS.txt" "$checksums_sig_path"; then
+        rm -rf "$meta_dir"
+        err "无法下载 SHA256SUMS.txt.sig，拒绝信任未签名校验清单"
+        return 1
+    fi
+    if ! verify_file_with_local_signature "$checksums_path" "$checksums_sig_path" "SHA256SUMS.txt"; then
+        rm -rf "$meta_dir"
         return 1
     fi
 
     expected_hash="$(expected_release_checksum "$checksums_path" "$file_name")"
-    rm -f "$checksums_path"
+    rm -rf "$meta_dir"
 
     if [ -z "$expected_hash" ]; then
         err "SHA256SUMS.txt 中未找到 ${file_name} 的校验值"
         return 1
     fi
+    if [[ ! "$expected_hash" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        err "SHA256SUMS.txt 中 ${file_name} 的校验值格式无效"
+        return 1
+    fi
+    expected_hash="$(printf '%s' "$expected_hash" | tr 'A-F' 'a-f')"
 
     if ! verify_release_signature "$file_path" "$file_name"; then
         return 1
@@ -241,8 +305,11 @@ copy_backup_verified() {
     local source_path="$1"
     local backup_path="$2"
 
+    if [ -L "$source_path" ] || [ ! -f "$source_path" ]; then
+        return 1
+    fi
     rm -f "$backup_path"
-    cp "$source_path" "$backup_path"
+    cp -P "$source_path" "$backup_path"
     if [ ! -s "$backup_path" ]; then
         return 1
     fi
@@ -255,8 +322,37 @@ copy_backup_verified() {
         return 1
     fi
 
-    chmod +x "$backup_path"
+    chmod 700 "$backup_path"
     printf '%s\n' "$source_hash"
+}
+
+install_root_file() {
+    local src_path="$1"
+    local dst_path="$2"
+    local mode="$3"
+    if [ "${EUID:-1}" -eq 0 ]; then
+        install -o root -g root -m "$mode" "$src_path" "$dst_path"
+    else
+        install -m "$mode" "$src_path" "$dst_path"
+    fi
+}
+
+install_binary_safe() {
+    local src_path="$1"
+    local dst_path="$2"
+    local dst_dir
+    dst_dir="$(dirname "$dst_path")"
+
+    if [ -L "$dst_dir" ] || [ -L "$dst_path" ]; then
+        err "拒绝向符号链接路径安装二进制: ${dst_path}"
+        return 1
+    fi
+    if [ -e "$dst_path" ] && [ ! -f "$dst_path" ]; then
+        err "目标路径不是常规文件: ${dst_path}"
+        return 1
+    fi
+    mkdir -p "$dst_dir"
+    install_root_file "$src_path" "$dst_path" 0755
 }
 
 restore_backup_verified() {
@@ -264,10 +360,29 @@ restore_backup_verified() {
     local destination_path="$2"
     local expected_hash="$3"
 
-    cp "$backup_path" "$destination_path"
-    chmod +x "$destination_path"
+    install_binary_safe "$backup_path" "$destination_path" || return 1
     if [ -n "$expected_hash" ] && [ "$(sha256_file "$destination_path")" != "$expected_hash" ]; then
         return 1
+    fi
+}
+
+can_drop_privs_for_verify() {
+    [ "${EUID:-1}" -eq 0 ] \
+        && [ "$RUNTIME_USER" != "root" ] \
+        && id -u "$RUNTIME_USER" >/dev/null 2>&1 \
+        && { command -v runuser >/dev/null 2>&1 || command -v su >/dev/null 2>&1; }
+}
+
+run_compat_probe_as_user() {
+    local user="$1"
+    local work_dir="$2"
+    local bin_path="$3"
+    local db_file="${work_dir}/wait.db"
+    if command -v runuser >/dev/null 2>&1; then
+        (cd "$work_dir" && runuser -u "$user" -- env WAIT_DB_FILE="$db_file" "$bin_path" server -l 127.0.0.1:0)
+    else
+        # shellcheck disable=SC2016
+        su -s /bin/sh "$user" -c 'cd "$1" && WAIT_DB_FILE="$2" exec "$3" server -l 127.0.0.1:0' _ "$work_dir" "$db_file" "$bin_path"
     fi
 }
 
@@ -275,15 +390,44 @@ verify_binary_compatible() {
     local binary_path="$1"
     local verify_output=""
     local verify_status=0
-    local verify_dir
-    verify_dir="$(mktemp -d "${INSTALL_DIR}/wait.verify.XXXXXX" 2>/dev/null || mktemp -d)"
+    local verify_dir work_dir probe_bin drop_privs=0
+
+    verify_dir="$(make_private_temp_dir "wait-monitor-verify")"
     TMP_DIRS+=("$verify_dir")
+    work_dir="$verify_dir"
+    probe_bin="$binary_path"
+
+    if can_drop_privs_for_verify; then
+        drop_privs=1
+        mkdir -p "${verify_dir}/bin" "${verify_dir}/work"
+        install -o root -g "$RUNTIME_GROUP" -m 0550 "$binary_path" "${verify_dir}/bin/wait-monitor"
+        chown "root:${RUNTIME_GROUP}" "$verify_dir" "${verify_dir}/bin"
+        chmod 0750 "$verify_dir" "${verify_dir}/bin"
+        chown "${RUNTIME_USER}:${RUNTIME_GROUP}" "${verify_dir}/work"
+        chmod 0700 "${verify_dir}/work"
+        work_dir="${verify_dir}/work"
+        probe_bin="${verify_dir}/bin/wait-monitor"
+    fi
+
     if command -v timeout >/dev/null 2>&1; then
-        verify_output="$(cd "$verify_dir" && WAIT_DB_FILE="${verify_dir}/wait.db" timeout 8s "$binary_path" server -l 127.0.0.1:0 2>&1)" || verify_status=$?
+        if [ "$drop_privs" -eq 1 ]; then
+            if command -v runuser >/dev/null 2>&1; then
+                verify_output="$(cd "$work_dir" && timeout 8s runuser -u "$RUNTIME_USER" -- env WAIT_DB_FILE="${work_dir}/wait.db" "$probe_bin" server -l 127.0.0.1:0 2>&1)" || verify_status=$?
+            else
+                # shellcheck disable=SC2016
+                verify_output="$(timeout 8s su -s /bin/sh "$RUNTIME_USER" -c 'cd "$1" && WAIT_DB_FILE="$2" exec "$3" server -l 127.0.0.1:0' _ "$work_dir" "${work_dir}/wait.db" "$probe_bin" 2>&1)" || verify_status=$?
+            fi
+        else
+            verify_output="$(cd "$work_dir" && WAIT_DB_FILE="${work_dir}/wait.db" timeout 8s "$probe_bin" server -l 127.0.0.1:0 2>&1)" || verify_status=$?
+        fi
     else
         local out_file="${verify_dir}/verify.log"
         local pid waited=0
-        (cd "$verify_dir" && WAIT_DB_FILE="${verify_dir}/wait.db" "$binary_path" server -l 127.0.0.1:0 >"$out_file" 2>&1) &
+        if [ "$drop_privs" -eq 1 ]; then
+            run_compat_probe_as_user "$RUNTIME_USER" "$work_dir" "$probe_bin" >"$out_file" 2>&1 &
+        else
+            (cd "$work_dir" && WAIT_DB_FILE="${work_dir}/wait.db" "$probe_bin" server -l 127.0.0.1:0 >"$out_file" 2>&1) &
+        fi
         pid=$!
         while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 8 ]; do
             sleep 1
@@ -315,12 +459,12 @@ ensure_service_account() {
     fi
 
     if command -v useradd >/dev/null 2>&1; then
-        useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin --user-group "$SERVICE_USER" 2>/dev/null \
-            || useradd --system --home "$INSTALL_DIR" --shell /bin/false "$SERVICE_USER" 2>/dev/null \
+        useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin --user-group "$SERVICE_USER" 2>/dev/null \
+            || useradd --system --home "$DATA_DIR" --shell /bin/false "$SERVICE_USER" 2>/dev/null \
             || true
     elif command -v adduser >/dev/null 2>&1; then
-        adduser --system --home "$INSTALL_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
-            || adduser -S -D -H -h "$INSTALL_DIR" "$SERVICE_USER" 2>/dev/null \
+        adduser --system --home "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
+            || adduser -S -D -H -h "$DATA_DIR" "$SERVICE_USER" 2>/dev/null \
             || true
     fi
 
@@ -328,36 +472,38 @@ ensure_service_account() {
 }
 
 select_runtime_identity() {
-    local port="$1"
     RUNTIME_USER="root"
     RUNTIME_GROUP="root"
 
-    if ! ensure_service_account; then
-        warn "无法创建专用服务账号，将继续以 root 运行"
-        return
+    if ensure_service_account; then
+        # review-2026-07-27 low：低端口由 systemd unit 的 AmbientCapabilities=CAP_NET_BIND_SERVICE
+        # 授权，无需依赖本机 setcap 命令即可坚持非 root 运行。
+        RUNTIME_USER="$SERVICE_USER"
+        RUNTIME_GROUP="$(id -gn "$RUNTIME_USER" 2>/dev/null || printf '%s' "$SERVICE_GROUP")"
+        return 0
     fi
 
-    # review-2026-07-27 low：这里原来在低端口且没有 setcap 时退回 root 运行。
-    #
-    # 那道检查是 P0-7 之前的遗留：当时靠给二进制打 setcap 来绑定低端口。现在低端口
-    # 走的是 systemd unit 里的 AmbientCapabilities=CAP_NET_BIND_SERVICE（见
-    # needs_net_bind_capability），跟本机有没有 setcap 这个命令完全无关 —— 而最小化
-    # 镜像通常不带 libcap 工具，于是这些机器白白继续以 root 跑，拿不到 P0-7 的收益。
-    RUNTIME_USER="$SERVICE_USER"
-    RUNTIME_GROUP="$(id -gn "$RUNTIME_USER" 2>/dev/null || printf '%s' "$SERVICE_GROUP")"
+    if [ "${WAIT_ALLOW_ROOT:-0}" = "1" ]; then
+        warn "无法创建专用服务账号 ${SERVICE_USER}，因已显式设置 WAIT_ALLOW_ROOT=1，将继续以 root 运行"
+        return 0
+    fi
+
+    err "无法创建专用服务账号 ${SERVICE_USER}，拒绝默认回退到 root 运行。"
+    err "请检查 useradd/adduser 或手动创建账号 ${SERVICE_USER}；如确需以 root 运行，请显式设置 WAIT_ALLOW_ROOT=1。"
+    return 1
 }
 
 prepare_runtime_paths() {
-    mkdir -p "$INSTALL_DIR" "$SERVICE_DATA_DIR"
+    mkdir -p "$DATA_DIR" "$SERVICE_DATA_DIR"
     if [ "$RUNTIME_USER" != "root" ]; then
-        # 运行用户非 root：必须让它对 INSTALL_DIR 有进入权限，
-        # 否则 systemd 的 WorkingDirectory 会因 EACCES 直接退出 (status=200/CHDIR)。
-        chown "$RUNTIME_USER:$RUNTIME_GROUP" "$INSTALL_DIR"
-        chmod 750 "$INSTALL_DIR"
-        chown -R "$RUNTIME_USER:$RUNTIME_GROUP" "$SERVICE_DATA_DIR"
+        # 运行用户非 root：必须让它对 DATA_DIR 有进入及备份还原原子重命名权限
+        # （stageBackupRestore 会执行 os.Rename("./data", "./data.old")）。
+        chown -h "$RUNTIME_USER:$RUNTIME_GROUP" "$DATA_DIR"
+        chmod 750 "$DATA_DIR"
+        chown -R -h "$RUNTIME_USER:$RUNTIME_GROUP" "$SERVICE_DATA_DIR"
         chmod 750 "$SERVICE_DATA_DIR"
     else
-        chmod 700 "$INSTALL_DIR"
+        chmod 700 "$DATA_DIR"
     fi
 }
 
@@ -434,11 +580,17 @@ needs_net_bind_capability() {
     [ "$RUNTIME_USER" != "root" ] && [ "$port" -lt 1024 ]
 }
 
-# render_ambient_caps_directives 生成 unit 里的能力相关指令（不需要时输出空串）。
+# render_ambient_caps_directives 生成 unit 里的能力相关指令。
+# [S-M2] 高端口 (>=1024) 显式设置 CapabilityBoundingSet= 清空全部能力集；
+# 低端口 (<1024) 仅保留 CAP_NET_BIND_SERVICE。
 render_ambient_caps_directives() {
     local port="$1"
     if needs_net_bind_capability "$port"; then
         printf 'AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n'
+    elif [ "$port" -lt 1024 ]; then
+        printf 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n'
+    else
+        printf 'CapabilityBoundingSet=\n'
     fi
 }
 
@@ -474,7 +626,7 @@ detect_arch() {
 
 # ── Install state ──────────────────────────────────────────
 is_installed() {
-    [ -f "$BINARY_PATH" ]
+    [ -f "$BINARY_PATH" ] || [ -f "$LEGACY_BINARY_PATH" ]
 }
 
 # ── Dependencies ───────────────────────────────────────────
@@ -541,18 +693,21 @@ _do_install() {
     arch="$(detect_arch)"
     ok "检测到架构: ${BOLD}$arch${NC}"
 
-    step "创建目录..."
-    select_runtime_identity "$LISTEN_PORT"
-    mkdir -p "$INSTALL_DIR" "$DATA_DIR"
+    step "准备运行身份与数据目录..."
+    if ! select_runtime_identity "$LISTEN_PORT"; then
+        return 1
+    fi
     prepare_runtime_paths
-    ok "$INSTALL_DIR"
+    ok "数据目录: $DATA_DIR"
 
     local file_name="wait-linux-${arch}"
-    local download_url
+    local download_url stage_dir
     download_url="$(build_download_url "$file_name")"
+    stage_dir="$(make_private_temp_dir "wait-monitor-install")"
+    TMP_DIRS+=("$stage_dir")
 
     step "下载二进制文件..."
-    TMP_DOWNLOAD_PATH="$(mktemp "$INSTALL_DIR/wait.download.XXXXXX")"
+    TMP_DOWNLOAD_PATH="${stage_dir}/${file_name}"
     (download_release_asset "$download_url" "$TMP_DOWNLOAD_PATH") 2>&1 &
     local download_pid=$!
     if ! spinner "$download_pid" "正在下载..."; then
@@ -566,7 +721,7 @@ _do_install() {
         return 1
     fi
 
-    chmod +x "$TMP_DOWNLOAD_PATH"
+    chmod 755 "$TMP_DOWNLOAD_PATH"
 
     step "验证二进制兼容性..."
     if ! verify_binary_compatible "$TMP_DOWNLOAD_PATH"; then
@@ -578,10 +733,12 @@ _do_install() {
     fi
     ok "二进制验证通过"
 
-    install -m 755 "$TMP_DOWNLOAD_PATH" "$BINARY_PATH"
-    rm -f "$TMP_DOWNLOAD_PATH"
+    if ! install_binary_safe "$TMP_DOWNLOAD_PATH" "$BINARY_PATH"; then
+        return 1
+    fi
+    rm -rf "$stage_dir"
     TMP_DOWNLOAD_PATH=""
-    ok "下载完成"
+    ok "二进制已安装至 ${BINARY_PATH}"
     configure_binary_runtime_privileges "$LISTEN_PORT"
 
     if ! check_systemd; then
@@ -597,11 +754,11 @@ _do_install() {
 
     step "注册 systemd 服务..."
     systemctl daemon-reload
-    systemctl enable ${SERVICE_NAME}.service
-    systemctl start ${SERVICE_NAME}.service
+    systemctl enable "${SERVICE_NAME}.service"
+    systemctl start "${SERVICE_NAME}.service"
     ok "服务已注册并启动"
 
-    if systemctl is-active --quiet ${SERVICE_NAME}.service; then
+    if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
         ok "wait-monitor 运行中"
         echo
         step "获取初始密码..."
@@ -648,15 +805,13 @@ install_binary() {
 #
 # ReadWritePaths 放的是整个状态目录而不只是 data/：还原流程会在 WorkingDirectory
 # 下直接 rename ./data -> ./data.old.tmp 并写 ./backup/（dbcore.go 里的原子交换），
-# 只放开 data/ 会让还原在最后一步失败。
-# review-2026-07-26 P1-10
+# 只放开 data/ 会让还原在最后一步失败。二进制现已隔离到 /usr/local/bin/wait-monitor
+# （root:root 0755），不在 ReadWritePaths 内。
+# review-2026-07-26 P1-10 / [S-H2] / [S-M2]
 create_systemd_service() {
     local port="$1"
     local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
-    # 低端口需要的能力由 systemd 授予（见 render_ambient_caps_directives 的注释）。
     local AMBIENT_CAPS_DIRECTIVES
-    # $( ) 会吃掉结尾换行，而这里的结尾换行是有意义的（它把最后一条指令和
-    # 下一行的 PrivateTmp= 分开）。补一个哨兵字符再去掉，保住换行。
     AMBIENT_CAPS_DIRECTIVES="$(render_ambient_caps_directives "$port"; printf x)"
     AMBIENT_CAPS_DIRECTIVES="${AMBIENT_CAPS_DIRECTIVES%x}"
     rm -f "$(systemd_security_dropin_path 2>/dev/null || true)"
@@ -683,6 +838,10 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 RestrictSUIDSGID=true
 LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=true
 ReadWritePaths=${DATA_DIR}
 
 [Install]
@@ -715,6 +874,10 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 RestrictSUIDSGID=true
 LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=true
 ReadWritePaths=${writable_path}
 EOF
 }
@@ -811,22 +974,24 @@ upgrade_wait() {
         err "未检测到 systemd"
         return 1
     fi
-
-    if ! stop_service_quickly; then
+    if [ -L "$BINARY_DIR" ] || [ -L "$BINARY_PATH" ]; then
+        err "检测到二进制路径为符号链接，拒绝升级: ${BINARY_PATH}"
         return 1
     fi
 
-    local backup_path="${BINARY_PATH}.backup"
-    local backup_hash
-    backup_hash="$(copy_backup_verified "$BINARY_PATH" "$backup_path")" || {
-        err "备份当前二进制失败，已中止升级"
-        systemctl start ${SERVICE_NAME}.service
+    local backup_source=""
+    local migrating_legacy=0
+    if [ -f "$BINARY_PATH" ] && [ ! -L "$BINARY_PATH" ]; then
+        backup_source="$BINARY_PATH"
+    elif [ -f "$LEGACY_BINARY_PATH" ] && [ ! -L "$LEGACY_BINARY_PATH" ]; then
+        backup_source="$LEGACY_BINARY_PATH"
+        migrating_legacy=1
+    else
+        err "未找到可升级的常规二进制文件"
         return 1
-    }
-    local current_port
-    local current_working_directory
-    local configured_user
-    local configured_group
+    fi
+
+    local current_port current_working_directory configured_user configured_group
     current_port="$(current_service_port)"
     current_working_directory="$(current_service_working_directory)"
     configured_user="$(current_service_user)"
@@ -849,81 +1014,115 @@ upgrade_wait() {
         RUNTIME_USER="root"
         RUNTIME_GROUP="root"
     fi
-    prepare_runtime_paths
 
-    local arch
+    local arch file_name download_url stage_dir
     arch="$(detect_arch)"
-    local file_name="wait-linux-${arch}"
-    local download_url
+    file_name="wait-linux-${arch}"
     download_url="$(build_download_url "$file_name")"
+    stage_dir="$(make_private_temp_dir "wait-monitor-upgrade")"
+    TMP_DIRS+=("$stage_dir")
 
+    # [S-M2] Download, verify signature/checksum, and run compatibility probe in a
+    # root-only 0700 temp dir BEFORE stopping the active service.
     step "下载最新版本..."
-    TMP_DOWNLOAD_PATH="$(mktemp "$INSTALL_DIR/wait.download.XXXXXX")"
+    TMP_DOWNLOAD_PATH="${stage_dir}/${file_name}"
     if ! download_release_asset "$download_url" "$TMP_DOWNLOAD_PATH"; then
-        err "下载失败，正在恢复"
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
-        configure_binary_runtime_privileges "$current_port" || true
-        systemctl start ${SERVICE_NAME}.service
+        err "下载失败，当前服务保持运行未受影响"
         return 1
     fi
     if ! verify_downloaded_release_file "$TMP_DOWNLOAD_PATH" "$file_name"; then
-        err "新二进制校验失败，恢复备份并终止"
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
-        configure_binary_runtime_privileges "$current_port" || true
-        systemctl start ${SERVICE_NAME}.service
+        err "新二进制校验失败，当前服务保持运行未受影响"
         return 1
     fi
-    chmod +x "$TMP_DOWNLOAD_PATH"
-    ok "下载完成"
+    chmod 755 "$TMP_DOWNLOAD_PATH"
+    ok "下载与校验完成"
 
     step "验证二进制兼容性..."
     if ! verify_binary_compatible "$TMP_DOWNLOAD_PATH"; then
-        err "二进制文件不兼容，恢复备份并终止"
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
-        configure_binary_runtime_privileges "$current_port" || true
-        systemctl start ${SERVICE_NAME}.service
+        err "二进制文件不兼容，当前服务保持运行未受影响"
         return 1
     fi
     ok "二进制验证通过"
-    install -m 755 "$TMP_DOWNLOAD_PATH" "$BINARY_PATH"
-    rm -f "$TMP_DOWNLOAD_PATH"
-    TMP_DOWNLOAD_PATH=""
-    # configure_binary_runtime_privileges 现在只做幂等的 setcap -r 清理，不会失败，
-    # 原来的失败回滚分支已删除（review-2026-07-27 清理）。
+
+    if ! stop_service_quickly; then
+        return 1
+    fi
+
+    local backup_path="${stage_dir}/wait-monitor.backup"
+    local backup_hash
+    backup_hash="$(copy_backup_verified "$backup_source" "$backup_path")" || {
+        err "备份当前二进制失败，已中止升级"
+        systemctl start "${SERVICE_NAME}.service" || true
+        return 1
+    }
+
+    prepare_runtime_paths
+
+    if ! install_binary_safe "$TMP_DOWNLOAD_PATH" "$BINARY_PATH"; then
+        err "安装新二进制失败，正在恢复"
+        if [ "$migrating_legacy" -eq 0 ]; then
+            restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败"
+        fi
+        systemctl start "${SERVICE_NAME}.service" || true
+        return 1
+    fi
     configure_binary_runtime_privileges "$current_port"
+
+    # 若主 unit 仍指向旧路径 /opt/wait-monitor/wait-monitor，平滑迁移至 /usr/local/bin/wait-monitor
+    # 并保留管理员定制的其他参数；失败回滚时一并恢复。
+    local service_file service_file_backup=""
+    service_file="$(current_service_file)"
+    if [ -f "$service_file" ] && [ ! -L "$service_file" ] && grep -Fq "ExecStart=${LEGACY_BINARY_PATH}" "$service_file"; then
+        service_file_backup="${stage_dir}/${SERVICE_NAME}.service.backup"
+        cp -p "$service_file" "$service_file_backup"
+        sed "s|^ExecStart=${LEGACY_BINARY_PATH}|ExecStart=${BINARY_PATH}|" "$service_file_backup" > "${stage_dir}/${SERVICE_NAME}.service.migrated"
+        install_root_file "${stage_dir}/${SERVICE_NAME}.service.migrated" "$service_file" 0644
+    fi
 
     # 保留管理员维护的主 unit（bind 地址、Group、Environment、ExecStart flags 等），
     # 仅用 drop-in 增加本项目负责的安全项。失败回滚时 drop-in 也必须恢复。
-    local security_dropin
-    local security_dropin_backup=""
+    local security_dropin security_dropin_backup=""
     security_dropin="$(systemd_security_dropin_path)"
-    if [ -f "$security_dropin" ]; then
-        security_dropin_backup="${security_dropin}.upgrade-backup"
+    if [ -f "$security_dropin" ] && [ ! -L "$security_dropin" ]; then
+        security_dropin_backup="${stage_dir}/20-wait-security.conf.backup"
         cp -p "$security_dropin" "$security_dropin_backup"
     fi
     create_systemd_security_dropin "$current_port" "$current_working_directory"
     systemctl daemon-reload
 
-    systemctl start ${SERVICE_NAME}.service
-    if systemctl is-active --quiet ${SERVICE_NAME}.service; then
+    systemctl start "${SERVICE_NAME}.service"
+    if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
         ok "wait-monitor 升级成功"
-        rm -f "$backup_path"
+        # 新 unit 启动确认无误后，清理旧路径常规二进制（严禁跟随符号链接）。
+        if [ -f "$LEGACY_BINARY_PATH" ] && [ ! -L "$LEGACY_BINARY_PATH" ]; then
+            rm -f "$LEGACY_BINARY_PATH"
+        fi
+        if [ -f "${LEGACY_BINARY_PATH}.backup" ] && [ ! -L "${LEGACY_BINARY_PATH}.backup" ]; then
+            rm -f "${LEGACY_BINARY_PATH}.backup"
+        fi
+        rm -rf "$stage_dir"
+        TMP_DOWNLOAD_PATH=""
     else
         err "服务升级后未能启动"
         warn "正在回滚到备份版本..."
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
+        if [ "$migrating_legacy" -eq 1 ]; then
+            rm -f "$BINARY_PATH"
+            restore_backup_verified "$backup_path" "$LEGACY_BINARY_PATH" "$backup_hash" || err "恢复旧路径备份校验失败"
+        else
+            restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败"
+        fi
+        if [ -n "$service_file_backup" ] && [ -f "$service_file_backup" ]; then
+            install_root_file "$service_file_backup" "$service_file" 0644
+        fi
         if [ -n "$security_dropin_backup" ] && [ -f "$security_dropin_backup" ]; then
-            mv -f "$security_dropin_backup" "$security_dropin"
+            install_root_file "$security_dropin_backup" "$security_dropin" 0644
         else
             rm -f "$security_dropin"
         fi
         systemctl daemon-reload
         configure_binary_runtime_privileges "$current_port" || true
-        systemctl start ${SERVICE_NAME}.service || true
+        systemctl start "${SERVICE_NAME}.service" || true
         return 1
-    fi
-    if [ -n "$security_dropin_backup" ]; then
-        rm -f "$security_dropin_backup"
     fi
 }
 
@@ -957,9 +1156,14 @@ uninstall_wait() {
         ok "systemd 服务已移除"
     fi
 
-    rm -f "$BINARY_PATH"
+    if [ -f "$BINARY_PATH" ] && [ ! -L "$BINARY_PATH" ]; then
+        rm -f "$BINARY_PATH"
+    fi
+    if [ -f "$LEGACY_BINARY_PATH" ] && [ ! -L "$LEGACY_BINARY_PATH" ]; then
+        rm -f "$LEGACY_BINARY_PATH"
+    fi
     ok "二进制文件已删除"
-    rmdir "$INSTALL_DIR" 2>/dev/null || warn "数据目录 $INSTALL_DIR 不为空，已保留"
+    rmdir "$DATA_DIR" 2>/dev/null || warn "数据目录 $DATA_DIR 不为空，已保留"
 
     echo
     ok "wait-monitor 卸载完成"
@@ -981,15 +1185,15 @@ show_logs() {
     if ! check_systemd; then err "未检测到 systemd"; return; fi
     step "查看 wait-monitor 服务日志:"
     echo
-    journalctl -u ${SERVICE_NAME} -f --no-pager
+    journalctl -u "${SERVICE_NAME}" -f --no-pager
 }
 
 restart_service() {
     if ! is_installed; then err "wait-monitor 未安装"; return; fi
     if ! check_systemd; then err "未检测到 systemd"; return; fi
     step "重启 wait-monitor 服务..."
-    systemctl restart ${SERVICE_NAME}.service
-    if systemctl is-active --quiet ${SERVICE_NAME}.service; then
+    systemctl restart "${SERVICE_NAME}.service"
+    if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
         ok "服务已重启"
     else
         err "重启失败"
@@ -1000,22 +1204,23 @@ stop_service() {
     if ! is_installed; then err "wait-monitor 未安装"; return; fi
     if ! check_systemd; then err "未检测到 systemd"; return; fi
     step "停止 wait-monitor 服务..."
-    systemctl stop ${SERVICE_NAME}.service
+    systemctl stop "${SERVICE_NAME}.service"
     ok "服务已停止"
 }
 
 # ── Uninstall agent ────────────────────────────────────────
 # Agent 卸载唯一入口是 canonical 的 install-agent.sh --uninstall（无痕卸载：systemd
-# unit、安装目录整体、老版本残留的状态/配置目录、系统用户 wait-agent，并 rotate
-# journald 日志）。本脚本不维护第二份卸载实现。
+# unit、安装目录整体、状态/配置目录、系统用户 wait-agent，并 rotate journald 日志）。
+# 本脚本不维护第二份卸载实现。
 #
-# 安全边界（P0-2）：严禁直接执行 /opt/wait/install-agent.sh 等位于非特权 wait-agent
-# 可写目录中的未验签脚本（否则被攻陷的 wait-agent 可提权为 root）。
+# 安全边界（P0-2 / [S-H2]）：严禁直接执行 /opt/wait/install-agent.sh 等位于非特权
+# wait-agent 可写目录中的未验签脚本（否则被攻陷的 wait-agent 可提权为 root）。
 #   - 默认路径：下载 install-agent.sh 与 install-agent.sh.sig 到 0700 临时目录，
 #     使用内置 RELEASE_PUBKEY_PEM 完成 ECDSA P-256 验签后再以 root 执行。
 #   - 显式覆盖 WAIT_AGENT_INSTALLER：强制校验目标为 root(uid=0) 所有、非符号链接、
-#     非组/全局可写的常规文件，且同路径 .sig 验签通过，否则一律拒绝。
-# review-2026-10-05 / P0-2
+#     非组/全局可写的常规文件，先复制到私密 root 0700 临时目录并仅对私有副本完成
+#     ECDSA 验签与执行，消除验签与执行之间的 TOCTOU 窗口。
+# review-2026-10-05 / P0-2 / [S-H2]
 
 VERIFIED_AGENT_INSTALLER=""
 
@@ -1029,8 +1234,9 @@ file_perm_octal() {
 
 verify_local_agent_installer() {
     local installer="$1"
-    local owner_uid perm
+    local owner_uid perm tmp_dir tmp_installer tmp_sig
 
+    VERIFIED_AGENT_INSTALLER=""
     if [ -L "$installer" ] || [ ! -f "$installer" ]; then
         err "拒绝执行：WAIT_AGENT_INSTALLER 必须是常规非符号链接文件: $installer"
         return 1
@@ -1045,22 +1251,35 @@ verify_local_agent_installer() {
         err "拒绝执行：WAIT_AGENT_INSTALLER 不得对组或其他用户可写（当前权限=${perm:-unknown}）: $installer"
         return 1
     fi
-    if ! verify_file_with_local_signature "$installer" "${installer}.sig" "$installer"; then
+    if [ -L "${installer}.sig" ] || [ ! -f "${installer}.sig" ]; then
+        err "缺少有效签名文件: ${installer}.sig"
+        return 1
+    fi
+
+    # [S-H2] Copy candidate script and .sig into a private 0700 directory BEFORE
+    # verifying signature, and execute ONLY the verified private copy.
+    tmp_dir="$(make_private_temp_dir "wait-agent-local")"
+    TMP_DIRS+=("$tmp_dir")
+    tmp_installer="${tmp_dir}/install-agent.sh"
+    tmp_sig="${tmp_dir}/install-agent.sh.sig"
+    cp -P "$installer" "$tmp_installer"
+    cp -P "${installer}.sig" "$tmp_sig"
+    chmod 600 "$tmp_installer" "$tmp_sig"
+
+    if ! verify_file_with_local_signature "$tmp_installer" "$tmp_sig" "$installer"; then
+        rm -rf "$tmp_dir"
         err "拒绝执行未通过 ECDSA 签名校验的本地卸载脚本: $installer"
         return 1
     fi
+    VERIFIED_AGENT_INSTALLER="$tmp_installer"
 }
 
 download_verified_agent_installer() {
-    local old_umask tmp_dir tmp_installer tmp_sig
+    local tmp_dir tmp_installer tmp_sig
     local installer_url sig_url
 
     VERIFIED_AGENT_INSTALLER=""
-    old_umask="$(umask)"
-    umask 077
-    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/wait-agent-uninstall.XXXXXX")"
-    umask "$old_umask"
-    chmod 700 "$tmp_dir"
+    tmp_dir="$(make_private_temp_dir "wait-agent-uninstall")"
     TMP_DIRS+=("$tmp_dir")
 
     tmp_installer="${tmp_dir}/install-agent.sh"
@@ -1089,13 +1308,14 @@ show_manual_agent_uninstall_instructions() {
     sig_url="$(build_download_url "install-agent.sh.sig")"
     pubkey_url="$(build_download_url "RELEASE_PUBKEY.pem")"
     warn "自动下载或验签 canonical 卸载脚本失败"
-    info "  请手动下载并完成 ECDSA 签名校验后再执行无痕卸载："
+    info "  请手动下载并先校验公钥指纹，再完成 ECDSA 签名校验后执行无痕卸载："
     info "    ${CYAN}curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o install-agent.sh \\${NC}"
     info "        ${CYAN}${installer_url}${NC}"
     info "    ${CYAN}curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o install-agent.sh.sig \\${NC}"
     info "        ${CYAN}${sig_url}${NC}"
     info "    ${CYAN}curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o RELEASE_PUBKEY.pem \\${NC}"
     info "        ${CYAN}${pubkey_url}${NC}"
+    info "    ${CYAN}test \"\$(openssl pkey -pubin -in RELEASE_PUBKEY.pem -outform DER | sha256sum | awk '{print \$1}')\" = \"${RELEASE_PUBKEY_DER_SHA256}\"${NC}"
     info "    ${CYAN}openssl dgst -sha256 -verify RELEASE_PUBKEY.pem -signature install-agent.sh.sig install-agent.sh${NC}"
     info "    ${CYAN}sudo bash install-agent.sh --uninstall${NC}"
     info "  安装时用过自定义参数的，卸载须保持一致：${CYAN}--install-dir <DIR> --install-service-name <NAME>${NC}"
@@ -1112,8 +1332,9 @@ uninstall_agent() {
         if ! verify_local_agent_installer "$installer"; then
             return 1
         fi
-        step "使用已验签的本地 canonical 卸载入口: $installer"
-        bash "$installer" --uninstall
+        local verified_installer="$VERIFIED_AGENT_INSTALLER"
+        step "使用已验签的本地 canonical 卸载副本: $installer"
+        bash "$verified_installer" --uninstall
         return
     fi
 

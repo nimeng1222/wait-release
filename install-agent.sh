@@ -20,8 +20,7 @@ jndWyXnh3jM+TWNVvBarlcPGAEDxmIQAAYel8QIDJgzIs7xSKE9oLtvmmg==
 
 SYSTEMD_DIR="/etc/systemd/system"
 PROC_ROOT="/proc"
-# 老版本部署残留目录：老 agent 的 netstatic 状态/配置目录（含 net_static.json）。
-# 仅在卸载时删除，安装流程不再创建任何 /var/lib、/etc 目录。
+# Agent 持久状态目录（auto-discovery.json 等隔离出 INSTALL_DIR）；卸载最后实例时移除。
 AGENT_DATA_DIR="/var/lib/wait-agent"
 LEGACY_ETC_DIR="/etc/wait-agent"
 HEALTH_ATTEMPTS=15
@@ -52,26 +51,37 @@ usage() {
 卸载说明:
   远程卸载通道已移除，--uninstall 是唯一的卸载入口，必须登录到节点本地以 root 执行。
   自定义安装参数时须与安装时一致（--install-dir / --install-service-name）。
-  卸载会移除 systemd unit、安装目录整体（二进制、env、自更新产物）、老版本残留目录
+  卸载会移除 systemd unit、安装目录整体（二进制、env、自更新产物）、状态目录
   （/var/lib/wait-agent、/etc/wait-agent）、系统用户 wait-agent，并 rotate journald 日志。
 EOF
 }
 
+STAGE_DIR=""
 TMP_DOWNLOAD_PATH=""
 TMP_TARGET_MANIFEST_PATH=""
+TMP_UPDATE_MANIFEST_PATH=""
 TMP_ENV_PATH=""
+TMP_UPDATE_STATE_PATH=""
 TMP_SERVICE_PATH=""
 TMP_FILES=()
 BINARY_BACKUP_PATH=""
 ENV_BACKUP_PATH=""
+UPDATE_STATE_BACKUP_PATH=""
 SERVICE_BACKUP_PATH=""
 AGENT_PATH=""
 ENV_FILE=""
+UPDATE_STATE_FILE=""
 SERVICE_FILE=""
 SERVICE_UNIT=""
 EXPECTED_BINARY_HASH=""
+MANIFEST_VERSION=""
+MANIFEST_SEQUENCE=""
+MANIFEST_DIGEST=""
+MANIFEST_EXPECTED_LENGTH=""
+MANIFEST_EXPECTED_SHA256=""
 HAD_BINARY=0
 HAD_ENV=0
+HAD_UPDATE_STATE=0
 HAD_SERVICE=0
 WAS_ACTIVE=0
 WAS_ENABLED=0
@@ -82,6 +92,10 @@ INSTALL_DIR_CREATED=0
 INSTALL_DIR_MODIFIED=0
 INSTALL_DIR_ORIG_OWNER=""
 INSTALL_DIR_ORIG_MODE=""
+AGENT_DATA_DIR_CREATED=0
+AGENT_DATA_DIR_MODIFIED=0
+AGENT_DATA_DIR_ORIG_OWNER=""
+AGENT_DATA_DIR_ORIG_MODE=""
 CHOWNED_STATE_FILES=()
 CHOWNED_STATE_OWNERS=()
 AGENT_PROCESSES_REMAIN=0
@@ -89,12 +103,39 @@ AGENT_PROCESSES_REMAIN=0
 remove_if_set() {
     local path="$1"
     if [[ -n "$path" ]]; then
-        rm -f "$path"
+        rm -f -- "$path"
     fi
 }
 
 track_tmp_file() {
     TMP_FILES+=("$1")
+}
+
+# Option 1A: All staging artifacts (downloads, signatures, manifests, staged
+# config/unit, rollback backups) live in a private root-owned 0700 directory
+# completely outside INSTALL_DIR so wait-agent can never race or plant symlinks.
+ensure_stage_dir() {
+    if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+        return 0
+    fi
+    local old_umask
+    old_umask="$(umask)"
+    umask 077
+    STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wait-agent-stage.XXXXXX")"
+    umask "$old_umask"
+    chmod 700 "$STAGE_DIR"
+}
+
+make_stage_file() {
+    local pattern="$1"
+    ensure_stage_dir
+    local old_umask path
+    old_umask="$(umask)"
+    umask 077
+    path="$(mktemp "${STAGE_DIR}/${pattern}")"
+    umask "$old_umask"
+    track_tmp_file "$path"
+    printf '%s\n' "$path"
 }
 
 stat_owner() {
@@ -111,15 +152,23 @@ restore_install_dir_metadata() {
     local i
     for ((i = ${#CHOWNED_STATE_FILES[@]} - 1; i >= 0; i--)); do
         if [[ -e "${CHOWNED_STATE_FILES[$i]}" && ! -L "${CHOWNED_STATE_FILES[$i]}" && -n "${CHOWNED_STATE_OWNERS[$i]}" ]]; then
-            chown "${CHOWNED_STATE_OWNERS[$i]}" "${CHOWNED_STATE_FILES[$i]}" >/dev/null 2>&1 || return 1
+            chown -h "${CHOWNED_STATE_OWNERS[$i]}" "${CHOWNED_STATE_FILES[$i]}" >/dev/null 2>&1 || return 1
         fi
     done
-    if [[ "$INSTALL_DIR_CREATED" != "1" && "$INSTALL_DIR_MODIFIED" == "1" && -d "$INSTALL_DIR" ]]; then
+    if [[ "$INSTALL_DIR_CREATED" != "1" && "$INSTALL_DIR_MODIFIED" == "1" && -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]]; then
         if [[ -n "$INSTALL_DIR_ORIG_OWNER" ]]; then
-            chown "$INSTALL_DIR_ORIG_OWNER" "$INSTALL_DIR" >/dev/null 2>&1 || return 1
+            chown -h "$INSTALL_DIR_ORIG_OWNER" "$INSTALL_DIR" >/dev/null 2>&1 || return 1
         fi
         if [[ -n "$INSTALL_DIR_ORIG_MODE" ]]; then
             chmod "$INSTALL_DIR_ORIG_MODE" "$INSTALL_DIR" >/dev/null 2>&1 || return 1
+        fi
+    fi
+    if [[ "$AGENT_DATA_DIR_CREATED" != "1" && "$AGENT_DATA_DIR_MODIFIED" == "1" && -d "$AGENT_DATA_DIR" && ! -L "$AGENT_DATA_DIR" ]]; then
+        if [[ -n "$AGENT_DATA_DIR_ORIG_OWNER" ]]; then
+            chown -h "$AGENT_DATA_DIR_ORIG_OWNER" "$AGENT_DATA_DIR" >/dev/null 2>&1 || return 1
+        fi
+        if [[ -n "$AGENT_DATA_DIR_ORIG_MODE" ]]; then
+            chmod "$AGENT_DATA_DIR_ORIG_MODE" "$AGENT_DATA_DIR" >/dev/null 2>&1 || return 1
         fi
     fi
 }
@@ -129,15 +178,21 @@ restore_file() {
     local target_path="$2"
     local existed="$3"
 
+    if [[ -L "$target_path" ]]; then
+        log_err "拒绝向符号链接回滚文件: $target_path"
+        return 1
+    fi
     if [[ "$existed" == "1" ]]; then
         if [[ -z "$backup_path" || ! -f "$backup_path" ]]; then
             log_err "回滚文件缺失: $target_path"
             return 1
         fi
-        mv -f "$backup_path" "$target_path"
-        return
+        rm -f -- "$target_path" || return 1
+        cp -P -p "$backup_path" "$target_path" || return 1
+        rm -f -- "$backup_path"
+        return 0
     fi
-    rm -f "$target_path"
+    rm -f -- "$target_path"
 }
 
 rollback_installation() {
@@ -149,23 +204,24 @@ rollback_installation() {
 
     log_err "安装健康检查失败，正在恢复旧版本"
     set +e
-    systemctl stop "$SERVICE_UNIT" >/dev/null 2>&1
+    systemctl stop -- "$SERVICE_UNIT" >/dev/null 2>&1
     restore_file "$BINARY_BACKUP_PATH" "$AGENT_PATH" "$HAD_BINARY" || failed=1
     restore_file "$ENV_BACKUP_PATH" "$ENV_FILE" "$HAD_ENV" || failed=1
+    restore_file "$UPDATE_STATE_BACKUP_PATH" "$UPDATE_STATE_FILE" "$HAD_UPDATE_STATE" || failed=1
     restore_file "$SERVICE_BACKUP_PATH" "$SERVICE_FILE" "$HAD_SERVICE" || failed=1
     restore_install_dir_metadata || failed=1
     systemctl daemon-reload >/dev/null 2>&1 || failed=1
 
     if [[ "$WAS_ENABLED" == "1" ]]; then
-        systemctl enable "$SERVICE_UNIT" >/dev/null 2>&1 || failed=1
+        systemctl enable -- "$SERVICE_UNIT" >/dev/null 2>&1 || failed=1
     else
-        systemctl disable "$SERVICE_UNIT" >/dev/null 2>&1 || true
+        systemctl disable -- "$SERVICE_UNIT" >/dev/null 2>&1 || true
     fi
     if [[ "$WAS_ACTIVE" == "1" ]]; then
-        systemctl restart "$SERVICE_UNIT" >/dev/null 2>&1 || failed=1
-        systemctl is-active --quiet "$SERVICE_UNIT" || failed=1
+        systemctl restart -- "$SERVICE_UNIT" >/dev/null 2>&1 || failed=1
+        systemctl is-active --quiet -- "$SERVICE_UNIT" || failed=1
     else
-        systemctl stop "$SERVICE_UNIT" >/dev/null 2>&1 || true
+        systemctl stop -- "$SERVICE_UNIT" >/dev/null 2>&1 || true
     fi
     set -e
 
@@ -174,7 +230,7 @@ rollback_installation() {
         log_ok "已恢复安装前的二进制、配置和服务状态"
         return 0
     fi
-    log_err "自动回滚未完整成功；已保留 rollback 文件供人工恢复"
+    log_err "自动回滚未完整成功；已保留 rollback 文件供人工恢复: ${STAGE_DIR:-<none>}"
     return 1
 }
 
@@ -184,13 +240,15 @@ cleanup() {
 
     if [[ "$COMMIT_STARTED" == "1" && "$INSTALL_SUCCEEDED" != "1" && "$ROLLBACK_DONE" != "1" ]]; then
         rollback_installation || status=1
-    elif [[ "$INSTALL_SUCCEEDED" != "1" && "$ROLLBACK_DONE" != "1" && "$INSTALL_DIR_CREATED" != "1" && "$INSTALL_DIR_MODIFIED" == "1" ]]; then
+    elif [[ "$INSTALL_SUCCEEDED" != "1" && "$ROLLBACK_DONE" != "1" && ( "$INSTALL_DIR_MODIFIED" == "1" || "$AGENT_DATA_DIR_MODIFIED" == "1" ) ]]; then
         restore_install_dir_metadata || true
     fi
 
     remove_if_set "$TMP_DOWNLOAD_PATH"
     remove_if_set "$TMP_TARGET_MANIFEST_PATH"
+    remove_if_set "$TMP_UPDATE_MANIFEST_PATH"
     remove_if_set "$TMP_ENV_PATH"
+    remove_if_set "$TMP_UPDATE_STATE_PATH"
     remove_if_set "$TMP_SERVICE_PATH"
     local tmp_file
     for tmp_file in "${TMP_FILES[@]+"${TMP_FILES[@]}"}"; do
@@ -199,10 +257,17 @@ cleanup() {
     if [[ "$COMMIT_STARTED" != "1" || "$INSTALL_SUCCEEDED" == "1" || "$ROLLBACK_DONE" == "1" ]]; then
         remove_if_set "$BINARY_BACKUP_PATH"
         remove_if_set "$ENV_BACKUP_PATH"
+        remove_if_set "$UPDATE_STATE_BACKUP_PATH"
         remove_if_set "$SERVICE_BACKUP_PATH"
+        if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+            rm -rf -- "$STAGE_DIR"
+        fi
     fi
     if [[ "$INSTALL_DIR_CREATED" == "1" && "$INSTALL_SUCCEEDED" != "1" ]]; then
         rmdir "$INSTALL_DIR" >/dev/null 2>&1 || true
+    fi
+    if [[ "$AGENT_DATA_DIR_CREATED" == "1" && "$INSTALL_SUCCEEDED" != "1" ]]; then
+        rmdir "$AGENT_DATA_DIR" >/dev/null 2>&1 || true
     fi
 
     exit "$status"
@@ -270,8 +335,8 @@ normalize_install_dir() {
 }
 
 validate_inputs() {
-    if [[ "$RELEASE_REPO_URL" != https://* ]]; then
-        log_err "Release 地址必须使用 HTTPS"
+    if [[ ! "$RELEASE_REPO_URL" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; then
+        log_err "Release 地址必须使用合法 HTTPS URL"
         return 1
     fi
     if [[ "$INSTALL_DIR" != /* || "$INSTALL_DIR" == "/" ]]; then
@@ -283,8 +348,15 @@ validate_inputs() {
         return 1
     fi
     INSTALL_DIR="$(normalize_install_dir "$INSTALL_DIR")" || return 1
-    if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ || "$SERVICE_NAME" == "." || "$SERVICE_NAME" == ".." || "$SERVICE_NAME" == *..* ]]; then
-        log_err "服务名只能包含字母、数字、点、下划线、@ 和连字符，且不能包含 .. 或空白/特殊字符"
+    if [[ "$UNINSTALL" != "1" ]]; then
+        if [[ "$AGENT_DATA_DIR" != /* || "$AGENT_DATA_DIR" == "/" || "$AGENT_DATA_DIR" == *'%'* || "$AGENT_DATA_DIR" == *'"'* || "$AGENT_DATA_DIR" == *"'"* || "$AGENT_DATA_DIR" == *\\* || "$AGENT_DATA_DIR" =~ [[:space:][:cntrl:]] ]]; then
+            log_err "状态目录路径无效: $AGENT_DATA_DIR"
+            return 1
+        fi
+        AGENT_DATA_DIR="$(normalize_install_dir "$AGENT_DATA_DIR")" || return 1
+    fi
+    if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ || "$SERVICE_NAME" == *..* ]]; then
+        log_err "服务名必须以字母或数字开头，只能包含字母、数字、点、下划线、@ 和连字符，且不能包含 .. 或空白/特殊字符"
         return 1
     fi
     if [[ "$ENDPOINT" == *$'\n'* || "$ENDPOINT" == *$'\r'* || "$TOKEN" == *$'\n'* || "$TOKEN" == *$'\r'* ]]; then
@@ -388,12 +460,6 @@ download_release_asset() {
         --output "$output_path" "$url"
 }
 
-download_release_checksum_sidecar() {
-    local binary_name="$1"
-    local checksum_path="$2"
-    download_release_asset "$(build_release_asset_url "${binary_name}.sha256")" "$checksum_path" 4096
-}
-
 download_release_signature_sidecar() {
     local binary_name="$1"
     local signature_path="$2"
@@ -405,23 +471,21 @@ verify_release_signature() {
     local file_name="$2"
     local signature_path public_key_path
 
-    signature_path="$(mktemp)"
-    track_tmp_file "$signature_path"
+    signature_path="$(make_stage_file "sig.XXXXXX")"
     if ! download_release_signature_sidecar "$file_name" "$signature_path"; then
-        rm -f "$signature_path"
-        log_err "无法下载 ${file_name}.sig，拒绝安装未签名二进制"
+        rm -f -- "$signature_path"
+        log_err "无法下载 ${file_name}.sig，拒绝安装未签名产物"
         return 1
     fi
-    public_key_path="$(mktemp)"
-    track_tmp_file "$public_key_path"
+    public_key_path="$(make_stage_file "pubkey.XXXXXX")"
     printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$public_key_path"
     if ! openssl dgst -sha256 -verify "$public_key_path" -signature "$signature_path" "$file_path" >/dev/null 2>&1; then
-        rm -f "$signature_path" "$public_key_path"
+        rm -f -- "$signature_path" "$public_key_path"
         log_err "签名校验失败: ${file_name}"
         return 1
     fi
-    rm -f "$signature_path" "$public_key_path"
-    log_ok "ECDSA 签名校验通过"
+    rm -f -- "$signature_path" "$public_key_path"
+    log_ok "ECDSA 签名校验通过 (${file_name})"
 }
 
 select_release_binary_from_manifest() {
@@ -495,8 +559,7 @@ download_and_select_release_target() {
     local manifest_name="wait-agent-targets.tsv"
     local selected_binary
 
-    TMP_TARGET_MANIFEST_PATH="$(mktemp)"
-    track_tmp_file "$TMP_TARGET_MANIFEST_PATH"
+    TMP_TARGET_MANIFEST_PATH="$(make_stage_file "targets.tsv.XXXXXX")"
     if ! download_release_asset "$(build_release_asset_url "$manifest_name")" "$TMP_TARGET_MANIFEST_PATH" 262144; then
         log_err "无法下载 ${manifest_name}，拒绝猜测发布资产名称"
         return 1
@@ -513,10 +576,255 @@ download_and_select_release_target() {
     BINARY_NAME="$selected_binary"
 }
 
+# Parse signed wait-agent-update.json for the requested target without requiring
+# jq on minimal hosts (uses jq if available, portable awk fallback otherwise).
+parse_update_manifest_for_target() {
+    local manifest_path="$1"
+    local target_key="$2"
+
+    if command -v jq >/dev/null 2>&1; then
+        jq -er --arg target "$target_key" '
+            if (
+                ((keys | sort) == ["repository", "schema", "sequence", "tag", "targets", "version"]) and
+                (.targets | (type == "array" and length > 0)) and
+                (([.targets[].target] | unique | length) == (.targets | length)) and
+                (([.targets[].filename] | unique | length) == (.targets | length)) and
+                ([.targets[] | ((keys | sort) == ["filename", "length", "sha256", "target"])] | all)
+            ) then
+                (.targets | map(select(.target == $target))) as $matches |
+                if ($matches | length) == 1 then
+                    $matches[0] as $entry |
+                    [.schema, .version, (.sequence | tostring), .tag, $entry.filename, ($entry.length | tostring), $entry.sha256] | @tsv
+                else
+                    error("target not found")
+                end
+            else
+                error("invalid update manifest schema")
+            end
+        ' "$manifest_path"
+        return $?
+    fi
+
+    awk -v target_key="$target_key" '
+        function extract_string(src, key,    pat, rest, pos) {
+            pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+            if (match(src, pat)) {
+                rest = substr(src, RSTART, RLENGTH)
+                sub("^.*:[[:space:]]*\"", "", rest)
+                sub("\"$", "", rest)
+                return rest
+            }
+            return ""
+        }
+        function extract_int(src, key,    pat, rest) {
+            pat = "\"" key "\"[[:space:]]*:[[:space:]]*([0-9]+)"
+            if (match(src, pat)) {
+                rest = substr(src, RSTART, RLENGTH)
+                sub("^.*:[[:space:]]*", "", rest)
+                return rest
+            }
+            return ""
+        }
+        {
+            raw = raw $0
+        }
+        END {
+            gsub(/[\r\n]/, "", raw)
+            if (raw == "") {
+                exit 1
+            }
+            targets_pos = index(raw, "\"targets\"")
+            if (targets_pos == 0) {
+                exit 1
+            }
+            after_targets = substr(raw, targets_pos)
+            bracket_open = index(after_targets, "[")
+            bracket_close = index(after_targets, "]")
+            if (bracket_open == 0 || bracket_close <= bracket_open) {
+                exit 1
+            }
+            targets_body = substr(after_targets, bracket_open + 1, bracket_close - bracket_open - 1)
+            top_meta = substr(raw, 1, targets_pos - 1) substr(after_targets, bracket_close + 1)
+
+            schema = extract_string(top_meta, "schema")
+            version = extract_string(top_meta, "version")
+            sequence = extract_int(top_meta, "sequence")
+            tag = extract_string(top_meta, "tag")
+            if (schema == "" || version == "" || sequence == "" || tag == "") {
+                exit 1
+            }
+
+            selected_count = 0
+            rest = targets_body
+            while (match(rest, /\{[^{}]*\}/)) {
+                obj = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                t = extract_string(obj, "target")
+                fn = extract_string(obj, "filename")
+                len = extract_int(obj, "length")
+                sha = extract_string(obj, "sha256")
+                if (t == "" || fn == "" || len == "" || sha == "") {
+                    exit 1
+                }
+                if (seen_target[t]++ || seen_filename[fn]++) {
+                    exit 1
+                }
+                if (t == target_key) {
+                    sel_fn = fn
+                    sel_len = len
+                    sel_sha = sha
+                    selected_count++
+                }
+            }
+            if (selected_count != 1) {
+                exit 1
+            }
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", schema, version, sequence, tag, sel_fn, sel_len, sel_sha
+        }
+    ' "$manifest_path"
+}
+
+derive_update_sequence() {
+    local version="$1"
+    if [[ ! "$version" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        return 1
+    fi
+    local major minor patch
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    patch=$((10#${BASH_REMATCH[3]}))
+    if (( major >= 1000000 || minor >= 1000000 || patch >= 1000000 )); then
+        return 1
+    fi
+    printf '%s\n' "$((major * 1000000000000 + minor * 1000000 + patch))"
+}
+
+# Verify wait-agent-update.json + wait-agent-update.json.sig using the pinned
+# ECDSA public key and bind target filename, byte length, and SHA-256. [S-H3]
+download_and_verify_update_manifest() {
+    local target_os="$1"
+    local target_arch="$2"
+    local expected_binary_name="$3"
+    local manifest_name="wait-agent-update.json"
+    local target_key="${target_os}/${target_arch}"
+    local parsed schema version sequence tag manifest_filename manifest_length manifest_sha256 expected_sequence
+
+    TMP_UPDATE_MANIFEST_PATH="$(make_stage_file "update-manifest.json.XXXXXX")"
+    if ! download_release_asset "$(build_release_asset_url "$manifest_name")" "$TMP_UPDATE_MANIFEST_PATH" 65536; then
+        log_err "无法下载 ${manifest_name}，拒绝安装未绑定清单的资产"
+        return 1
+    fi
+    if [[ "$SKIP_SIGNATURE_VERIFY" == "1" ]]; then
+        if [[ "$ALLOW_UNSAFE_SKIP" != "1" ]]; then
+            log_err "拒绝跳过更新清单 ECDSA 签名校验"
+            return 1
+        fi
+        log_err "高危: 已跳过更新清单 ECDSA 签名校验"
+    elif ! verify_release_signature "$TMP_UPDATE_MANIFEST_PATH" "$manifest_name"; then
+        return 1
+    fi
+
+    if ! parsed="$(parse_update_manifest_for_target "$TMP_UPDATE_MANIFEST_PATH" "$target_key")"; then
+        log_err "更新清单 ${manifest_name} 格式无效或缺少目标 ${target_key}"
+        return 1
+    fi
+    IFS=$'\t' read -r schema version sequence tag manifest_filename manifest_length manifest_sha256 <<< "$parsed"
+
+    if [[ "$schema" != "wait-agent-update/v1" ]]; then
+        log_err "不支持的更新清单 schema: ${schema}"
+        return 1
+    fi
+    if ! expected_sequence="$(derive_update_sequence "$version")"; then
+        log_err "更新清单版本号无效: ${version}"
+        return 1
+    fi
+    if [[ "$sequence" != "$expected_sequence" ]]; then
+        log_err "更新清单序列号 (${sequence}) 与版本 (${version}) 不一致"
+        return 1
+    fi
+    if [[ "$tag" != "agent-${version}" ]]; then
+        log_err "更新清单 tag (${tag}) 与版本 (${version}) 不一致"
+        return 1
+    fi
+    if [[ "$manifest_filename" != "$expected_binary_name" ]]; then
+        log_err "更新清单文件名 (${manifest_filename}) 与目标清单 (${expected_binary_name}) 不一致"
+        return 1
+    fi
+    if [[ ! "$manifest_length" =~ ^[1-9][0-9]*$ ]] || (( manifest_length > 268435456 )); then
+        log_err "更新清单文件长度无效: ${manifest_length}"
+        return 1
+    fi
+    if [[ ! "$manifest_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+        log_err "更新清单 SHA-256 摘要无效: ${manifest_sha256}"
+        return 1
+    fi
+
+    MANIFEST_VERSION="$version"
+    MANIFEST_SEQUENCE="$sequence"
+    MANIFEST_EXPECTED_LENGTH="$manifest_length"
+    MANIFEST_EXPECTED_SHA256="$manifest_sha256"
+    MANIFEST_DIGEST="$(sha256_file "$TMP_UPDATE_MANIFEST_PATH")"
+    log_ok "签名更新清单校验通过 (${MANIFEST_VERSION}, seq=${MANIFEST_SEQUENCE})"
+}
+
+read_existing_update_state() {
+    local state_path="$1"
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '[(.highest_sequence // "" | tostring), (.manifest_sha256 // "")] | @tsv' "$state_path" 2>/dev/null || return 1
+        return 0
+    fi
+    awk '
+        { raw = raw $0 }
+        END {
+            gsub(/[\r\n]/, "", raw)
+            seq = ""
+            sha = ""
+            if (match(raw, /"highest_sequence"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                seq = substr(raw, RSTART, RLENGTH)
+                sub(/^.*:[[:space:]]*/, "", seq)
+            }
+            if (match(raw, /"manifest_sha256"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                sha = substr(raw, RSTART, RLENGTH)
+                sub(/^.*:[[:space:]]*"/, "", sha)
+                sub(/"$/, "", sha)
+            }
+            printf "%s\t%s\n", seq, sha
+        }
+    ' "$state_path"
+}
+
+check_update_manifest_anti_downgrade() {
+    local state_path="$1"
+    if [[ ! -f "$state_path" || -L "$state_path" ]]; then
+        return 0
+    fi
+    local parsed existing_seq="" existing_sha=""
+    if ! parsed="$(read_existing_update_state "$state_path")"; then
+        return 0
+    fi
+    IFS=$'\t' read -r existing_seq existing_sha <<< "$parsed"
+    if [[ -z "$existing_seq" || "$existing_seq" == "0" ]]; then
+        return 0
+    fi
+    if [[ ! "$existing_seq" =~ ^[1-9][0-9]*$ ]]; then
+        log_err "已有更新状态文件中的 highest_sequence 无效: ${existing_seq}"
+        return 1
+    fi
+    if (( MANIFEST_SEQUENCE < existing_seq )); then
+        log_err "拒绝降级安装：更新清单序列号 (${MANIFEST_SEQUENCE}, ${MANIFEST_VERSION}) 低于已记录最高序列号 (${existing_seq})"
+        return 1
+    fi
+    if (( MANIFEST_SEQUENCE == existing_seq )) && [[ -n "$existing_sha" && "$MANIFEST_DIGEST" != "$existing_sha" ]]; then
+        log_err "拒绝冲突清单：序列号 ${MANIFEST_SEQUENCE} 与已记录的清单摘要不一致"
+        return 1
+    fi
+    return 0
+}
+
 verify_downloaded_release_file() {
     local file_path="$1"
     local file_name="$2"
-    local checksum_path expected_hash actual_hash
+    local actual_length actual_hash
 
     if [[ "$SKIP_SIGNATURE_VERIFY" == "1" ]]; then
         if [[ "$ALLOW_UNSAFE_SKIP" != "1" ]]; then
@@ -537,26 +845,18 @@ verify_downloaded_release_file() {
         return 0
     fi
 
-    checksum_path="$(mktemp)"
-    track_tmp_file "$checksum_path"
-    if ! download_release_checksum_sidecar "$file_name" "$checksum_path"; then
-        rm -f "$checksum_path"
-        log_err "无法下载 ${file_name}.sha256，拒绝安装"
+    actual_length="$(wc -c < "$file_path" | tr -d '[:space:]')"
+    if [[ "$actual_length" != "$MANIFEST_EXPECTED_LENGTH" ]]; then
+        log_err "文件长度与签名清单不匹配: ${file_name} (actual=${actual_length}, expected=${MANIFEST_EXPECTED_LENGTH})"
         return 1
     fi
-    expected_hash="$(awk 'NF >= 1 {print $1; exit}' "$checksum_path")"
-    rm -f "$checksum_path"
-    if [[ ! "$expected_hash" =~ ^[0-9a-fA-F]{64}$ ]]; then
-        log_err "${file_name}.sha256 内容无效"
-        return 1
-    fi
-    expected_hash="$(printf '%s' "$expected_hash" | tr 'A-F' 'a-f')"
+
     actual_hash="$(sha256_file "$file_path")"
-    if [[ "$actual_hash" != "$expected_hash" ]]; then
-        log_err "SHA-256 校验失败: ${file_name}"
+    if [[ "$actual_hash" != "$MANIFEST_EXPECTED_SHA256" ]]; then
+        log_err "SHA-256 与签名清单不匹配: ${file_name}"
         return 1
     fi
-    log_ok "SHA-256 校验通过"
+    log_ok "SHA-256 与签名更新清单绑定校验通过"
 }
 
 quote_environment_value() {
@@ -571,7 +871,7 @@ quote_unit_value() {
 }
 
 write_staged_environment() {
-    TMP_ENV_PATH="$(mktemp "${INSTALL_DIR}/.${SERVICE_NAME}.env.new.XXXXXX")"
+    TMP_ENV_PATH="$(make_stage_file ".${SERVICE_NAME}.env.new.XXXXXX")"
     {
         printf 'AGENT_ENDPOINT=%s\n' "$(quote_environment_value "$ENDPOINT")"
         printf 'AGENT_TOKEN=%s\n' "$(quote_environment_value "$TOKEN")"
@@ -579,25 +879,31 @@ write_staged_environment() {
     chmod 600 "$TMP_ENV_PATH"
 }
 
+write_staged_update_state() {
+    TMP_UPDATE_STATE_PATH="$(make_stage_file ".agent.update_state.new.XXXXXX")"
+    printf '{"highest_sequence":%s,"manifest_sha256":"%s","version":"%s"}\n' \
+        "$MANIFEST_SEQUENCE" "$MANIFEST_DIGEST" "$MANIFEST_VERSION" > "$TMP_UPDATE_STATE_PATH"
+    chmod 600 "$TMP_UPDATE_STATE_PATH"
+}
+
 write_staged_service() {
-    TMP_SERVICE_PATH="$(mktemp "${SYSTEMD_DIR}/.${SERVICE_NAME}.service.new.XXXXXX")"
+    TMP_SERVICE_PATH="$(make_stage_file ".${SERVICE_NAME}.service.new.XXXXXX")"
     # 沙箱模型：agent 是纯出站客户端（gRPC/WebSocket 到主控），采集只读 /proc、/sys
     # （gopsutil host.Info、IOCounters 读 /proc/net/dev、温度读 /sys/class/hwmon）。
-    # 唯一落盘需求是自更新把 .prev/.pending_update/.update_state.json 写在二进制旁，
-    # 因此 ProtectSystem=strict 下 ReadWritePaths 只放开安装目录。
+    # 自更新将 .prev/.pending_update/.update_state.json 写在二进制旁（INSTALL_DIR），
+    # auto-discovery.json 等运行状态隔离在 AGENT_STATE_DIR（默认 /var/lib/wait-agent），
+    # 因此 ProtectSystem=strict 下 ReadWritePaths 仅放开安装目录与状态目录。
     # 与主控 unit（install-wait.sh create_systemd_service）逐项对照的差异：
     #   - CAP_NET_RAW 仅用于 privileged ICMP，不授予绑低端口等其它能力。
     #     AmbientCapabilities 也覆盖自更新后的普通 exec，不依赖二进制的
     #     setcap 属性（替换文件会丢失该属性）。review-2026-10-23 R04
-    #   - 额外收紧（主控 unit 没有的）：RestrictAddressFamilies、RestrictNamespaces、
+    #   - 额外收紧：RestrictAddressFamilies、RestrictNamespaces、
     #     SystemCallArchitectures=native、MemoryDenyWriteExecute。
     #   - AF_NETLINK 必须保留：Go 标准库 net.Interfaces() 与 gopsutil
     #     net.Connections()（TCP/UDP 连接计数）在 Linux 上走 rtnetlink/inet_diag
     #     netlink 套接字（monitoring/unit/ip.go、monitoring/unit/net.go）。
     #   - MemoryDenyWriteExecute 对 Go 运行时是安全的：Go 不做运行时代码生成（无 JIT），
     #     发布产物为纯 Go 静态二进制（CGO_ENABLED=0），不依赖 W+X 映射。
-    #   - 旧指令在极老 systemd 上会被忽略并告警（unit 仍可运行），与主控 unit 的
-    #     LockPersonality 等既有指令同样的兼容前提。
     cat > "$TMP_SERVICE_PATH" << EOF
 [Unit]
 Description=Wait Agent Service
@@ -605,6 +911,7 @@ After=network.target
 
 [Service]
 Type=simple
+Environment=AGENT_STATE_DIR=${AGENT_DATA_DIR}
 EnvironmentFile=-${ENV_FILE}
 ExecStart=$(quote_unit_value "$AGENT_PATH")
 WorkingDirectory=${INSTALL_DIR}
@@ -627,7 +934,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=true
 SystemCallArchitectures=native
 MemoryDenyWriteExecute=true
-ReadWritePaths=$(quote_unit_value "$INSTALL_DIR")
+ReadWritePaths=$(quote_unit_value "$INSTALL_DIR") $(quote_unit_value "$AGENT_DATA_DIR")
 
 [Install]
 WantedBy=multi-user.target
@@ -639,12 +946,17 @@ backup_file() {
     local source_path="$1"
     local backup_var="$2"
     local existed_var="$3"
+    local backup_name="$4"
     local backup_path=""
 
+    if [[ -L "$source_path" ]]; then
+        log_err "拒绝备份符号链接: $source_path"
+        return 1
+    fi
     if [[ -f "$source_path" ]]; then
-        backup_path="$(mktemp "${source_path}.rollback.XXXXXX")"
-        if ! cp -p "$source_path" "$backup_path"; then
-            rm -f "$backup_path"
+        backup_path="$(make_stage_file "${backup_name}.rollback.XXXXXX")"
+        if ! cp -P -p "$source_path" "$backup_path"; then
+            rm -f -- "$backup_path"
             return 1
         fi
         printf -v "$backup_var" '%s' "$backup_path"
@@ -671,8 +983,8 @@ process_environment_matches() {
 service_health_matches_install() {
     local pid process_hash
 
-    systemctl is-active --quiet "$SERVICE_UNIT" || return 1
-    pid="$(systemctl show "$SERVICE_UNIT" --property MainPID --value 2>/dev/null)"
+    systemctl is-active --quiet -- "$SERVICE_UNIT" || return 1
+    pid="$(systemctl show --property MainPID --value -- "$SERVICE_UNIT" 2>/dev/null)"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
     [[ -r "${PROC_ROOT}/${pid}/exe" ]] || return 1
     process_hash="$(sha256_file "${PROC_ROOT}/${pid}/exe")"
@@ -695,7 +1007,8 @@ wait_for_service_health() {
 
 chown_agent_runtime_files() {
     local target orig_owner
-    chown "$RUNTIME_USER:$RUNTIME_GROUP" "$INSTALL_DIR" "$AGENT_PATH" || return 1
+    chown -h "$RUNTIME_USER:$RUNTIME_GROUP" "$INSTALL_DIR" "$AGENT_PATH" || return 1
+    chown -h "$RUNTIME_USER:$RUNTIME_GROUP" "$AGENT_DATA_DIR" || return 1
     for target in \
         "${INSTALL_DIR}/agent.prev" \
         "${INSTALL_DIR}/agent.prev.tmp" \
@@ -713,26 +1026,108 @@ chown_agent_runtime_files() {
             orig_owner="$(stat_owner "$target" || true)"
             CHOWNED_STATE_FILES+=("$target")
             CHOWNED_STATE_OWNERS+=("$orig_owner")
-            chown "$RUNTIME_USER:$RUNTIME_GROUP" "$target" || return 1
+            chown -h "$RUNTIME_USER:$RUNTIME_GROUP" "$target" || return 1
         fi
     done
 }
 
+verify_commit_targets_safe() {
+    normalize_install_dir "$INSTALL_DIR" >/dev/null || return 1
+    normalize_install_dir "$AGENT_DATA_DIR" >/dev/null || return 1
+
+    if [[ -L "$INSTALL_DIR" || ( -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ) ]]; then
+        log_err "拒绝向符号链接或非目录路径安装: $INSTALL_DIR"
+        return 1
+    fi
+    if [[ -L "$AGENT_DATA_DIR" || ( -e "$AGENT_DATA_DIR" && ! -d "$AGENT_DATA_DIR" ) ]]; then
+        log_err "拒绝使用符号链接或非目录状态路径: $AGENT_DATA_DIR"
+        return 1
+    fi
+    local target
+    for target in "$AGENT_PATH" "$ENV_FILE" "$UPDATE_STATE_FILE" "$SERVICE_FILE"; do
+        if [[ -L "$target" ]]; then
+            log_err "检测到目标路径为符号链接，拒绝安装: $target"
+            return 1
+        fi
+        if [[ -e "$target" && ! -f "$target" ]]; then
+            log_err "目标路径不是常规文件，拒绝安装: $target"
+            return 1
+        fi
+    done
+}
+
+install_from_stage() {
+    local src="$1"
+    local dst="$2"
+    local mode="$3"
+
+    if [[ -L "$dst" ]]; then
+        log_err "拒绝覆盖符号链接: $dst"
+        return 1
+    fi
+    rm -f -- "$dst" || return 1
+    install -m "$mode" "$src" "$dst"
+}
+
 commit_installation() {
+    # Option 1A step 1: stop running wait-agent BEFORE touching INSTALL_DIR so no
+    # unprivileged process can race symlink/file replacement.
+    if [[ "$WAS_ACTIVE" == "1" ]]; then
+        systemctl stop -- "$SERVICE_UNIT" || return 1
+    fi
+
+    # Option 1A step 2: strictly reject symlinks/non-regular files before backup or write.
+    verify_commit_targets_safe || return 1
+
+    # Verify anti-downgrade floor against persisted update state now that service is stopped.
+    if ! check_update_manifest_anti_downgrade "$UPDATE_STATE_FILE"; then
+        if [[ "$WAS_ACTIVE" == "1" ]]; then
+            systemctl restart -- "$SERVICE_UNIT" >/dev/null 2>&1 || true
+        fi
+        return 1
+    fi
+
+    # Prepare INSTALL_DIR and AGENT_DATA_DIR (0700).
+    if [[ ! -d "$INSTALL_DIR" ]]; then
+        mkdir -p "$INSTALL_DIR" || return 1
+        INSTALL_DIR_CREATED=1
+    else
+        INSTALL_DIR_ORIG_OWNER="$(stat_owner "$INSTALL_DIR" || true)"
+        INSTALL_DIR_ORIG_MODE="$(stat_mode "$INSTALL_DIR" || true)"
+    fi
+    chmod 700 "$INSTALL_DIR" || return 1
+    INSTALL_DIR_MODIFIED=1
+
+    if [[ ! -d "$AGENT_DATA_DIR" ]]; then
+        mkdir -p "$AGENT_DATA_DIR" || return 1
+        AGENT_DATA_DIR_CREATED=1
+    else
+        AGENT_DATA_DIR_ORIG_OWNER="$(stat_owner "$AGENT_DATA_DIR" || true)"
+        AGENT_DATA_DIR_ORIG_MODE="$(stat_mode "$AGENT_DATA_DIR" || true)"
+    fi
+    chmod 700 "$AGENT_DATA_DIR" || return 1
+    AGENT_DATA_DIR_MODIFIED=1
+
+    # Option 1A step 3: copy rollback backups from verified non-symlink files into STAGE_DIR.
+    backup_file "$AGENT_PATH" BINARY_BACKUP_PATH HAD_BINARY "agent" || return 1
+    backup_file "$ENV_FILE" ENV_BACKUP_PATH HAD_ENV "${SERVICE_NAME}.env" || return 1
+    backup_file "$UPDATE_STATE_FILE" UPDATE_STATE_BACKUP_PATH HAD_UPDATE_STATE "agent.update_state.json" || return 1
+    backup_file "$SERVICE_FILE" SERVICE_BACKUP_PATH HAD_SERVICE "${SERVICE_NAME}.service" || return 1
+
     COMMIT_STARTED=1
-    mv -f "$TMP_DOWNLOAD_PATH" "$AGENT_PATH" || return 1
-    TMP_DOWNLOAD_PATH=""
-    mv -f "$TMP_ENV_PATH" "$ENV_FILE" || return 1
-    TMP_ENV_PATH=""
-    mv -f "$TMP_SERVICE_PATH" "$SERVICE_FILE" || return 1
-    TMP_SERVICE_PATH=""
+
+    # Option 1A step 4: install staged artifacts from root-only STAGE_DIR, then chown -h.
+    install_from_stage "$TMP_DOWNLOAD_PATH" "$AGENT_PATH" 755 || return 1
+    install_from_stage "$TMP_ENV_PATH" "$ENV_FILE" 600 || return 1
+    install_from_stage "$TMP_UPDATE_STATE_PATH" "$UPDATE_STATE_FILE" 600 || return 1
+    install_from_stage "$TMP_SERVICE_PATH" "$SERVICE_FILE" 644 || return 1
 
     if [[ "$RUNTIME_USER" != "root" ]]; then
         chown_agent_runtime_files || return 1
     fi
     systemctl daemon-reload || return 1
-    systemctl enable "$SERVICE_UNIT" || return 1
-    systemctl restart "$SERVICE_UNIT" || return 1
+    systemctl enable -- "$SERVICE_UNIT" || return 1
+    systemctl restart -- "$SERVICE_UNIT" || return 1
     wait_for_service_health
 }
 
@@ -896,8 +1291,8 @@ uninstall_agent() {
     fi
 
     log_step "卸载 wait agent..."
-    systemctl stop "$SERVICE_UNIT" >/dev/null 2>&1 || true
-    systemctl disable "$SERVICE_UNIT" >/dev/null 2>&1 || true
+    systemctl stop -- "$SERVICE_UNIT" >/dev/null 2>&1 || true
+    systemctl disable -- "$SERVICE_UNIT" >/dev/null 2>&1 || true
     if [[ "$has_other_instances" == "0" ]]; then
         if ! wait_for_agent_stop; then
             AGENT_PROCESSES_REMAIN=1
@@ -905,9 +1300,9 @@ uninstall_agent() {
         fi
     fi
 
-    rm -f "$SERVICE_FILE"
+    rm -f -- "$SERVICE_FILE"
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl reset-failed "$SERVICE_UNIT" >/dev/null 2>&1 || true
+    systemctl reset-failed -- "$SERVICE_UNIT" >/dev/null 2>&1 || true
 
     # 整目录删除覆盖：二进制、env、自更新产物（.prev/.pending_update/.update_state.json/.failed_update.json）
     # 以及落在安装目录的旧版 net_static.json 和 auto-discovery.json。目录不存在时为幂等空操作。
@@ -916,14 +1311,14 @@ uninstall_agent() {
     fi
 
     if [[ "$has_other_instances" == "1" ]]; then
-        log_info "  检测到其他使用 ${AGENT_USER} 的 systemd 服务，保留全局旧目录与系统用户 ${AGENT_USER}"
+        log_info "  检测到其他使用 ${AGENT_USER} 的 systemd 服务，保留全局状态目录与系统用户 ${AGENT_USER}"
     else
-        # 老版本部署残留（老 agent 的 netstatic 状态/配置目录，含 net_static.json）。
+        # 持久状态目录（/var/lib/wait-agent）与老版本残留目录（/etc/wait-agent）。
         # 不存在时为幂等空操作；删除失败（如权限）只告警不中断，账号删除有独立返回值。
-        if [[ -e "$AGENT_DATA_DIR" ]]; then
-            rm -rf -- "$AGENT_DATA_DIR" 2>/dev/null || log_err "无法删除旧状态目录: $AGENT_DATA_DIR"
+        if [[ -e "$AGENT_DATA_DIR" || -L "$AGENT_DATA_DIR" ]]; then
+            rm -rf -- "$AGENT_DATA_DIR" 2>/dev/null || log_err "无法删除状态目录: $AGENT_DATA_DIR"
         fi
-        if [[ -e "$LEGACY_ETC_DIR" ]]; then
+        if [[ -e "$LEGACY_ETC_DIR" || -L "$LEGACY_ETC_DIR" ]]; then
             rm -rf -- "$LEGACY_ETC_DIR" 2>/dev/null || log_err "无法删除旧配置目录: $LEGACY_ETC_DIR"
         fi
 
@@ -992,29 +1387,27 @@ case "$(uname -m)" in
     *) log_err "不支持的架构: $(uname -m)"; exit 1 ;;
 esac
 
+ensure_stage_dir
+
 if ! download_and_select_release_target linux "$ARCH"; then
     log_err "签名 target manifest 不支持 linux/${ARCH} systemd 安装"
+    exit 1
+fi
+
+if ! download_and_verify_update_manifest linux "$ARCH" "$BINARY_NAME"; then
+    log_err "签名更新清单校验失败，拒绝安装"
     exit 1
 fi
 
 SERVICE_UNIT="${SERVICE_NAME}.service"
 AGENT_PATH="${INSTALL_DIR}/agent"
 ENV_FILE="${INSTALL_DIR}/${SERVICE_NAME}.env"
+UPDATE_STATE_FILE="${INSTALL_DIR}/agent.update_state.json"
 SERVICE_FILE="${SYSTEMD_DIR}/${SERVICE_UNIT}"
 DOWNLOAD_URL="$(build_release_asset_url "$BINARY_NAME")"
 
-if [[ ! -d "$INSTALL_DIR" ]]; then
-    mkdir -p "$INSTALL_DIR"
-    INSTALL_DIR_CREATED=1
-else
-    INSTALL_DIR_ORIG_OWNER="$(stat_owner "$INSTALL_DIR" || true)"
-    INSTALL_DIR_ORIG_MODE="$(stat_mode "$INSTALL_DIR" || true)"
-fi
-chmod 700 "$INSTALL_DIR"
-INSTALL_DIR_MODIFIED=1
-
 log_step "下载并验证 agent 二进制..."
-TMP_DOWNLOAD_PATH="$(mktemp "${INSTALL_DIR}/.agent.download.XXXXXX")"
+TMP_DOWNLOAD_PATH="$(make_stage_file ".agent.download.XXXXXX")"
 download_release_asset "$DOWNLOAD_URL" "$TMP_DOWNLOAD_PATH"
 verify_downloaded_release_file "$TMP_DOWNLOAD_PATH" "$BINARY_NAME"
 chmod 755 "$TMP_DOWNLOAD_PATH"
@@ -1022,21 +1415,20 @@ EXPECTED_BINARY_HASH="$(sha256_file "$TMP_DOWNLOAD_PATH")"
 select_runtime_identity
 
 write_staged_environment
+write_staged_update_state
 write_staged_service
 
-if systemctl is-active --quiet "$SERVICE_UNIT"; then
+if systemctl is-active --quiet -- "$SERVICE_UNIT"; then
     WAS_ACTIVE=1
 fi
-if systemctl is-enabled --quiet "$SERVICE_UNIT"; then
+if systemctl is-enabled --quiet -- "$SERVICE_UNIT"; then
     WAS_ENABLED=1
 fi
-backup_file "$AGENT_PATH" BINARY_BACKUP_PATH HAD_BINARY
-backup_file "$ENV_FILE" ENV_BACKUP_PATH HAD_ENV
-backup_file "$SERVICE_FILE" SERVICE_BACKUP_PATH HAD_SERVICE
 
-# review-2026-08-17 P2-32: atomically replace all installation files, force a
-# restart, then verify the live process hash and effective credentials. Any
-# failure restores the prior binary/config/unit and active/enabled state.
+# review-2026-08-17 P2-32 / Option 1A: stop active service, reject symlinks,
+# back up to root-only STAGE_DIR, replace files from STAGE_DIR, restart, then
+# verify the live process hash and effective credentials. Any failure restores
+# the prior binary/config/unit and active/enabled state.
 if ! commit_installation; then
     rollback_installation || true
     log_err "安装失败，已尝试恢复旧版本"

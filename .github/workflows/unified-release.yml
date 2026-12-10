@@ -69,10 +69,9 @@ jobs:
           MAIN_VERSION_INPUT: ${{ inputs.main_version }}
           AGENT_VERSION_INPUT: ${{ inputs.agent_version }}
           PUBLISH_RELEASES_INPUT: ${{ inputs.publish_releases }}
-          # Least-privilege token separation: build only requires read access
-          # (private checkouts, tags, check-runs); prefer a dedicated read-only
-          # PAT in RELEASE_READ_TOKEN, falling back to RELEASE_GITHUB_TOKEN.
-          RELEASE_READ_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          # [S-H4] Strict least-privilege token separation: build job strictly
+          # requires read-only RELEASE_READ_TOKEN (no write-token fallback).
+          RELEASE_READ_TOKEN: ${{ secrets.RELEASE_READ_TOKEN }}
         run: |
           set -euo pipefail
           validate_ref() {
@@ -95,7 +94,7 @@ jobs:
           validate_version MAIN_VERSION_INPUT "${MAIN_VERSION_INPUT}"
           validate_version AGENT_VERSION_INPUT "${AGENT_VERSION_INPUT}"
           if [ -z "${RELEASE_READ_TOKEN}" ]; then
-            echo "Missing secret RELEASE_READ_TOKEN (or fallback RELEASE_GITHUB_TOKEN)" >&2
+            echo "Missing required read-only secret RELEASE_READ_TOKEN" >&2
             exit 1
           fi
           if [ "${PUBLISH_RELEASES_INPUT}" = "true" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
@@ -114,8 +113,7 @@ jobs:
         with:
           repository: nimeng1222/wait-monitor
           ref: ${{ inputs.main_ref }}
-          # Prefer read-only RELEASE_READ_TOKEN in build; write token stays in publish job.
-          token: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN }}
           path: wait-main
           fetch-depth: 0
           persist-credentials: false
@@ -125,7 +123,7 @@ jobs:
         with:
           repository: nimeng1222/wait-agent
           ref: ${{ inputs.agent_ref }}
-          token: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN }}
           path: wait-agent-main
           fetch-depth: 0
           persist-credentials: false
@@ -135,37 +133,43 @@ jobs:
         with:
           repository: nimeng1222/wait-web-next
           ref: ${{ inputs.web_ref }}
-          token: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          token: ${{ secrets.RELEASE_READ_TOKEN }}
           path: wait-web-next
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify Agent release target contract
-        run: bash wait-agent-main/scripts/verify-release-targets.sh --release-dir wait-release
-
+      # [S-H4] Gate protected CI status BEFORE executing any script from the
+      # checked-out source repositories (including verify-release-targets.sh).
       - name: Require protected CI for selected commits
         if: inputs.publish_releases
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN }}
         run: |
           set -euo pipefail
           require_test_check() {
             local repo="$1" checkout_dir="$2" sha
             sha="$(git -C "${checkout_dir}" rev-parse HEAD)"
-            local passed
-            passed="$(gh api --paginate "repos/${repo}/commits/${sha}/check-runs?per_page=100" --jq '.check_runs[] | select(.name == "test" and .status == "completed" and .conclusion == "success") | .id' | wc -l | tr -d ' ')"
-            if [ "${passed}" -lt 1 ]; then
-              echo "${repo}@${sha} has no successful protected test check-run" >&2
-              exit 1
-            fi
+            local run_ids run_id job_passed
+            run_ids="$(gh api "repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=20" --jq '.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .status == "completed" and .conclusion == "success") | .id')"
+            for run_id in ${run_ids}; do
+              job_passed="$(gh api --paginate "repos/${repo}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[] | select(.name == "test" and .status == "completed" and .conclusion == "success") | .id' | wc -l | tr -d ' ')"
+              if [ "${job_passed}" -ge 1 ]; then
+                return 0
+              fi
+            done
+            echo "${repo}@${sha} has no successful .github/workflows/ci.yml test job" >&2
+            exit 1
           }
           require_test_check nimeng1222/wait-monitor wait-main
           require_test_check nimeng1222/wait-agent wait-agent-main
           require_test_check nimeng1222/wait-web-next wait-web-next
 
+      - name: Verify Agent release target contract
+        run: bash wait-agent-main/scripts/verify-release-targets.sh --release-dir wait-release
+
       - name: Resolve release versions
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_READ_TOKEN }}
           MAIN_VERSION_INPUT: ${{ inputs.main_version }}
           AGENT_VERSION_INPUT: ${{ inputs.agent_version }}
         run: |
@@ -229,6 +233,12 @@ jobs:
             wait-main/go.sum
             wait-agent-main/go.sum
 
+      - name: Cache Go tools (govulncheck)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/go/bin
+          key: ${{ runner.os }}-go-tools-1.26.11-govulncheck-v1.6.0
+
       - name: Set up Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -236,28 +246,53 @@ jobs:
           cache: npm
           cache-dependency-path: wait-web-next/package-lock.json
 
+      - name: Cache Zig toolchain
+        id: cache-zig
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.local/zig-x86_64-linux-0.14.1
+          key: ${{ runner.os }}-zig-x86_64-linux-0.14.1-v1
+
       - name: Install Zig cross-compiler toolchain
         run: |
           set -euo pipefail
           ZIG_VERSION="0.14.1"
-          ZIG_TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          sudo apt-get update
-          sudo apt-get install -y build-essential curl minisign xz-utils
-          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}"
-          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}.minisig"
-          minisign -Vm "${ZIG_TARBALL}" -P "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U"
-          sudo tar -C /usr/local -Jxf "${ZIG_TARBALL}"
-          printf '%s\n' "/usr/local/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          ZIG_DIR="${HOME}/.local/zig-x86_64-linux-${ZIG_VERSION}"
+          if [ ! -x "${ZIG_DIR}/zig" ]; then
+            ZIG_TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            sudo apt-get update
+            sudo apt-get install -y build-essential curl minisign xz-utils
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}.minisig"
+            minisign -Vm "${ZIG_TARBALL}" -P "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U"
+            mkdir -p "${HOME}/.local"
+            tar -C "${HOME}/.local" -Jxf "${ZIG_TARBALL}"
+            rm -f "${ZIG_TARBALL}" "${ZIG_TARBALL}.minisig"
+          fi
+          printf '%s\n' "${ZIG_DIR}" >> "${GITHUB_PATH}"
+
+      - name: Cache Playwright browsers
+        id: cache-playwright
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('wait-web-next/package-lock.json') }}
 
       - name: Test selected sources and build frontend
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.cache-playwright.outputs.cache-hit }}
         run: |
           set -euo pipefail
           # review-2026-08-17 P2-32: first install, upgrade, credential rotation, and rollback.
           bash wait-release/tests/install-agent-smoke.sh
           bash wait-release/tests/install-wait-smoke.sh
           bash wait-release/release-version-plan-test.sh
-          (cd wait-main && go test -race ./... && go vet ./... && go install golang.org/x/vuln/cmd/govulncheck@v1.6.0 && "$(go env GOPATH)/bin/govulncheck" ./...)
-          (cd wait-agent-main && go test -race ./... && go vet ./... && go install golang.org/x/vuln/cmd/govulncheck@v1.6.0 && "$(go env GOPATH)/bin/govulncheck" ./...)
+          GOVULNCHECK_BIN="$(go env GOPATH)/bin/govulncheck"
+          if [ ! -x "${GOVULNCHECK_BIN}" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          fi
+          (cd wait-main && go test -race ./... && go vet ./... && "${GOVULNCHECK_BIN}" ./...)
+          (cd wait-agent-main && go test -race ./... && go vet ./... && "${GOVULNCHECK_BIN}" ./...)
           npm ci --prefix wait-web-next
           # review-2026-08-17 P2-2: gate both dependency trees and browser workflows before build/sign.
           npm audit --omit=dev --audit-level=high --prefix wait-web-next
@@ -265,7 +300,11 @@ jobs:
           npm run lint --prefix wait-web-next
           npm run test:unit --prefix wait-web-next
           npm run build --prefix wait-web-next
-          npx --prefix wait-web-next playwright install --with-deps chromium
+          if [ "${PLAYWRIGHT_CACHE_HIT}" = "true" ]; then
+            npx --prefix wait-web-next playwright install-deps chromium
+          else
+            npx --prefix wait-web-next playwright install --with-deps chromium
+          fi
           npm run test:e2e --prefix wait-web-next
 
       - name: Build unsigned artifact
@@ -297,19 +336,28 @@ jobs:
     permissions:
       contents: read
     steps:
+      # [S-H4] Checkout ONLY trusted wait-release (no untrusted source repos,
+      # read-only data comparison ONLY; never execute anything from checkout).
+      - name: Checkout trusted wait-release metadata for read-only verification
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: trusted-wait-release
+          persist-credentials: false
+
       - name: Download unsigned artifact
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: unsigned-release-output
           path: release-output
 
-      - name: Sign artifact without checkout or source execution
+      - name: Verify closure and sign artifact without executing source
         env:
           PUBLISH_RELEASES: ${{ inputs.publish_releases && '1' || '0' }}
           WAIT_RELEASE_SIGNING_KEY_PEM: ${{ inputs.publish_releases && secrets.WAIT_RELEASE_SIGNING_KEY_PEM || '' }}
         run: |
           set -euo pipefail
           out_dir="$PWD/release-output"
+          trusted_dir="$PWD/trusted-wait-release"
           key_path="${RUNNER_TEMP}/wait-release-signing-key.pem"
           cleanup() { rm -f "${key_path}"; }
           trap cleanup EXIT
@@ -324,48 +372,49 @@ jobs:
               exit 1
             fi
           done < <(find "${out_dir}" -type f -print0)
-          if [ ! -f "${out_dir}/wait-agent-version.txt" ] || [ ! -f "${out_dir}/PROVENANCE.json" ]; then
-            echo "Unsigned artifact is missing wait-agent-version.txt or PROVENANCE.json" >&2
+
+          # [S-H4] Byte-for-byte read-only verification of installers and target
+          # manifest against committed wait-release before loading signing key.
+          for canonical_asset in install-wait.sh install-agent.sh wait-agent-targets.tsv; do
+            if [ ! -f "${trusted_dir}/${canonical_asset}" ] || [ ! -f "${out_dir}/${canonical_asset}" ]; then
+              echo "Missing canonical asset for verification: ${canonical_asset}" >&2
+              exit 1
+            fi
+            if ! cmp -s "${trusted_dir}/${canonical_asset}" "${out_dir}/${canonical_asset}"; then
+              echo "Unsigned artifact ${canonical_asset} differs from committed wait-release copy" >&2
+              exit 1
+            fi
+          done
+
+          if [ ! -f "${out_dir}/wait-agent-version.txt" ] || [ ! -f "${out_dir}/PROVENANCE.json" ] || [ ! -f "${out_dir}/wait-agent-update.json" ]; then
+            echo "Unsigned artifact is missing wait-agent-version.txt, PROVENANCE.json, or wait-agent-update.json" >&2
             exit 1
           fi
+          main_version="$(jq -er '.versions.wait_main' "${out_dir}/PROVENANCE.json")"
           provenance_agent_version="$(jq -er '.versions.wait_agent' "${out_dir}/PROVENANCE.json")"
+          public_agent_tag="$(jq -er '.release_plan.public_agent_tag' "${out_dir}/PROVENANCE.json")"
           pointer_agent_version="$(tr -d '\r\n' < "${out_dir}/wait-agent-version.txt")"
+          if [[ ! "${main_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "${provenance_agent_version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "PROVENANCE.json contains invalid release versions" >&2
+            exit 1
+          fi
+          agent_major=$((10#${BASH_REMATCH[1]}))
+          agent_minor=$((10#${BASH_REMATCH[2]}))
+          agent_patch=$((10#${BASH_REMATCH[3]}))
+          if [ "${agent_major}" -ge 1000000 ] || [ "${agent_minor}" -ge 1000000 ] || [ "${agent_patch}" -ge 1000000 ]; then
+            echo "Agent version components exceed monotonic update sequence radix" >&2
+            exit 1
+          fi
+          expected_agent_sequence="$((agent_major * 1000000000000 + agent_minor * 1000000 + agent_patch))"
           if [ "${pointer_agent_version}" != "${provenance_agent_version}" ]; then
             echo "wait-agent-version.txt (${pointer_agent_version}) does not match PROVENANCE.json .versions.wait_agent (${provenance_agent_version})" >&2
             exit 1
           fi
-          umask 077
-          if [ "${PUBLISH_RELEASES}" = "1" ]; then
-            if [ -z "${WAIT_RELEASE_SIGNING_KEY_PEM}" ]; then
-              echo "Missing secret WAIT_RELEASE_SIGNING_KEY_PEM" >&2
-              exit 1
-            fi
-            printf '%s\n' "${WAIT_RELEASE_SIGNING_KEY_PEM}" > "${key_path}"
-          else
-            openssl ecparam -name prime256v1 -genkey -noout -out "${key_path}"
-          fi
-          openssl pkey -in "${key_path}" -pubout -out "${out_dir}/RELEASE_PUBKEY.pem"
-          pubkey_hash="$(openssl pkey -pubin -in "${out_dir}/RELEASE_PUBKEY.pem" -outform DER | sha256sum | awk '{print $1}')"
-          if [ "${PUBLISH_RELEASES}" = "1" ] && [ "${pubkey_hash}" != "fd23f7753c6f9865adaeed9178ed222fbf1f6e173d89334783dcacb4915c3166" ]; then
-            echo "Signing key does not match the pinned release trust root" >&2
+          if [ "${public_agent_tag}" != "agent-${provenance_agent_version}" ]; then
+            echo "PROVENANCE.json public_agent_tag (${public_agent_tag}) does not match agent-${provenance_agent_version}" >&2
             exit 1
           fi
-          find "${out_dir}" -type f -name '*.sig' -delete
-          sed -i.bak 's/release signing mode: unsigned-build/release signing mode: isolated-release-signing/' "${out_dir}/MANIFEST.txt"
-          rm -f "${out_dir}/MANIFEST.txt.bak"
-          rm -f "${out_dir}/SHA256SUMS.txt"
-          checksum_inputs=()
-          while IFS= read -r file_path; do
-            checksum_inputs+=("${file_path}")
-          done < <(find "${out_dir}" -type f ! -name 'SHA256SUMS.txt' ! -name '*.sig' -print | LC_ALL=C sort)
-          (
-            cd "${out_dir}"
-            : > SHA256SUMS.txt
-            for file_path in "${checksum_inputs[@]}"; do
-              relative="${file_path#"${out_dir}"/}"
-              printf '%s  %s\n' "$(sha256sum "${file_path}" | awk '{print $1}')" "${relative}" >> SHA256SUMS.txt
-            done
-          )
+
           signature_targets=(
             "${out_dir}/wait-main/wait-linux-amd64"
             "${out_dir}/wait-main/wait-linux-arm64"
@@ -375,6 +424,7 @@ jobs:
             "${out_dir}/wait-agent-targets.tsv"
             "${out_dir}/SHA256SUMS.txt"
           )
+          published_target_specs=()
           target_count=0
           declare -A target_keys=()
           declare -A target_filenames=()
@@ -411,6 +461,7 @@ jobs:
                 exit 1
               fi
               signature_targets+=("${out_dir}/wait-agent/${filename}")
+              published_target_specs+=("${target_key}|${filename}")
               target_count=$((target_count + 1))
             fi
           done < <(tail -n +2 "${out_dir}/wait-agent-targets.tsv")
@@ -418,6 +469,86 @@ jobs:
             echo "Agent target manifest contains no published targets" >&2
             exit 1
           fi
+
+          # [S-H4] Cross-verify wait-agent-update.json schema, versions, file
+          # lengths, and SHA-256 digests against actual binaries BEFORE signing.
+          if ! jq -cS . "${out_dir}/wait-agent-update.json" | cmp -s - "${out_dir}/wait-agent-update.json"; then
+            echo "wait-agent-update.json is not canonical compact sorted JSON" >&2
+            exit 1
+          fi
+          if ! jq -e \
+            --arg repository "nimeng1222/wait-release" \
+            --arg schema "wait-agent-update/v1" \
+            --argjson sequence "${expected_agent_sequence}" \
+            --arg tag "${public_agent_tag}" \
+            --arg version "${provenance_agent_version}" \
+            --argjson target_count "${target_count}" '
+              (keys == ["repository", "schema", "sequence", "tag", "targets", "version"]) and
+              .repository == $repository and
+              .schema == $schema and
+              .sequence == $sequence and
+              .tag == $tag and
+              .version == $version and
+              (.targets | (type == "array" and length == $target_count)) and
+              (([.targets[].target] | unique | length) == $target_count) and
+              (([.targets[].filename] | unique | length) == $target_count) and
+              ([.targets[] | (keys == ["filename", "length", "sha256", "target"])] | all)
+            ' "${out_dir}/wait-agent-update.json" >/dev/null; then
+            echo "wait-agent-update.json metadata does not match release plan" >&2
+            exit 1
+          fi
+          expected_targets="$(printf '%s\n' "${published_target_specs[@]}" | LC_ALL=C sort)"
+          actual_targets="$(jq -r '.targets[] | [.target, .filename] | join("|")' "${out_dir}/wait-agent-update.json" | LC_ALL=C sort)"
+          if [ "${actual_targets}" != "${expected_targets}" ]; then
+            echo "wait-agent-update.json target set does not match wait-agent-targets.tsv" >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r manifest_filename expected_length expected_digest; do
+            agent_bin="${out_dir}/wait-agent/${manifest_filename}"
+            if [ ! -f "${agent_bin}" ]; then
+              echo "wait-agent-update.json references missing binary: ${manifest_filename}" >&2
+              exit 1
+            fi
+            actual_length="$(wc -c < "${agent_bin}" | tr -d '[:space:]')"
+            actual_digest="$(sha256sum "${agent_bin}" | awk '{print $1}')"
+            if [ "${expected_length}" != "${actual_length}" ] || [ "${expected_digest}" != "${actual_digest}" ]; then
+              echo "wait-agent-update.json length/SHA-256 mismatch for ${manifest_filename}" >&2
+              exit 1
+            fi
+          done < <(jq -r '.targets[] | [.filename, (.length | tostring), .sha256] | @tsv' "${out_dir}/wait-agent-update.json")
+
+          umask 077
+          if [ "${PUBLISH_RELEASES}" = "1" ]; then
+            if [ -z "${WAIT_RELEASE_SIGNING_KEY_PEM}" ]; then
+              echo "Missing secret WAIT_RELEASE_SIGNING_KEY_PEM" >&2
+              exit 1
+            fi
+            printf '%s\n' "${WAIT_RELEASE_SIGNING_KEY_PEM}" > "${key_path}"
+          else
+            openssl ecparam -name prime256v1 -genkey -noout -out "${key_path}"
+          fi
+          openssl pkey -in "${key_path}" -pubout -out "${out_dir}/RELEASE_PUBKEY.pem"
+          pubkey_hash="$(openssl pkey -pubin -in "${out_dir}/RELEASE_PUBKEY.pem" -outform DER | sha256sum | awk '{print $1}')"
+          if [ "${PUBLISH_RELEASES}" = "1" ] && [ "${pubkey_hash}" != "fd23f7753c6f9865adaeed9178ed222fbf1f6e173d89334783dcacb4915c3166" ]; then
+            echo "Signing key does not match the pinned release trust root" >&2
+            exit 1
+          fi
+          find "${out_dir}" -type f -name '*.sig' -delete
+          sed -i.bak 's/release signing mode: unsigned-build/release signing mode: isolated-release-signing/' "${out_dir}/MANIFEST.txt"
+          rm -f "${out_dir}/MANIFEST.txt.bak"
+          rm -f "${out_dir}/SHA256SUMS.txt"
+          checksum_inputs=()
+          while IFS= read -r file_path; do
+            checksum_inputs+=("${file_path}")
+          done < <(find "${out_dir}" -type f ! -name 'SHA256SUMS.txt' ! -name '*.sig' -print | LC_ALL=C sort)
+          (
+            cd "${out_dir}"
+            : > SHA256SUMS.txt
+            for file_path in "${checksum_inputs[@]}"; do
+              relative="${file_path#"${out_dir}"/}"
+              printf '%s  %s\n' "$(sha256sum "${file_path}" | awk '{print $1}')" "${relative}" >> SHA256SUMS.txt
+            done
+          )
           for file_path in "${signature_targets[@]}"; do
             if [ ! -f "${file_path}" ]; then
               echo "Missing signature target: ${file_path}" >&2

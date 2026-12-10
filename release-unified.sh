@@ -2,7 +2,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-$SCRIPT_DIR}"
+if [ -z "${ROOT_DIR:-}" ]; then
+  if [ -d "${SCRIPT_DIR}/wait-main" ]; then
+    ROOT_DIR="${SCRIPT_DIR}"
+  elif [ -d "${SCRIPT_DIR}/../wait-main" ]; then
+    ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+  else
+    ROOT_DIR="${SCRIPT_DIR}"
+  fi
+fi
 WEB_DIR="${ROOT_DIR}/wait-web-next"
 MAIN_DIR="${ROOT_DIR}/wait-main"
 AGENT_DIR="${ROOT_DIR}/wait-agent-main"
@@ -15,7 +23,13 @@ INSTALLER_DIR="${INSTALLER_DIR:-${SCRIPT_DIR}}"
 if [ ! -f "${INSTALLER_DIR}/install-wait.sh" ] || [ ! -f "${INSTALLER_DIR}/install-agent.sh" ]; then
   INSTALLER_DIR="${ROOT_DIR}/wait-release"
 fi
-STAGING_ROOT="${STAGING_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/wait-release.XXXXXX")}"
+if [ -z "${STAGING_ROOT:-}" ]; then
+  _old_umask="$(umask)"
+  umask 077
+  STAGING_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/wait-release.XXXXXX")"
+  umask "${_old_umask}"
+  unset _old_umask
+fi
 KEEP_STAGING="${KEEP_STAGING:-0}"
 MAIN_STAGING_DIR="${STAGING_ROOT}/wait-main"
 MAIN_THEME_DIST_DIR="${MAIN_STAGING_DIR}/public/defaultTheme/dist"
@@ -27,7 +41,10 @@ TRUSTED_RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE29f9FZIEMzvfTiaJGd6zPgpOZnIL
 jndWyXnh3jM+TWNVvBarlcPGAEDxmIQAAYel8QIDJgzIs7xSKE9oLtvmmg==
 -----END PUBLIC KEY-----'
+# Capture signing key path into a non-exported shell variable and unset the
+# environment variable immediately so build/test/npm/go steps never see it.
 RELEASE_SIGNING_KEY="${WAIT_RELEASE_SIGNING_KEY:-}"
+unset WAIT_RELEASE_SIGNING_KEY
 RELEASE_SIGNING_PUBKEY_ASSET="RELEASE_PUBKEY.pem"
 TEMP_RELEASE_SIGNING_KEY=""
 RELEASE_SIGNING_MODE="configured"
@@ -195,66 +212,90 @@ write_npm_inventory() {
 
 write_provenance_metadata() {
   local output_path="$1"
-  local node_version
-  local npm_version
-  local main_go_version
-  local agent_go_version
-  local web_revision
-	local agent_release_required_json="false"
-	if [ "${AGENT_RELEASE_REQUIRED}" = "1" ]; then
-		agent_release_required_json="true"
-	fi
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "ERROR: jq is required to generate PROVENANCE.json" >&2
+    exit 1
+  fi
+  local node_version npm_version main_go_version agent_go_version web_revision
+  local main_branch main_head agent_branch agent_head
+  local agent_release_required_json="false"
+  if [ "${AGENT_RELEASE_REQUIRED}" = "1" ]; then
+    agent_release_required_json="true"
+  fi
   node_version="$(node -v)"
   npm_version="$(npm -v)"
   main_go_version="$(cd "${MAIN_DIR}" && go env GOVERSION)"
   agent_go_version="$(cd "${AGENT_DIR}" && go env GOVERSION)"
+  main_branch="$(git -C "${MAIN_DIR}" rev-parse --abbrev-ref HEAD)"
+  main_head="$(git -C "${MAIN_DIR}" rev-parse HEAD)"
+  agent_branch="$(git -C "${AGENT_DIR}" rev-parse --abbrev-ref HEAD)"
+  agent_head="$(git -C "${AGENT_DIR}" rev-parse HEAD)"
   if [ -d "${WEB_DIR}/.git" ]; then
     web_revision="${WEB_COMMIT:-$(git -C "${WEB_DIR}" rev-parse HEAD 2>/dev/null || true)}"
   else
     web_revision="workspace"
   fi
-  cat > "${output_path}" <<EOF
-{
-  "builder": "release-unified.sh",
-  "versions": {
-    "wait_main": "${MAIN_VERSION}",
-    "wait_agent": "${AGENT_VERSION}"
-  },
-  "inputs": {
-    "wait_main": {
-      "repo": "${MAIN_PRIVATE_REPO}",
-      "branch": "$(git -C "${MAIN_DIR}" rev-parse --abbrev-ref HEAD)",
-      "commit": "$(git -C "${MAIN_DIR}" rev-parse HEAD)"
-    },
-    "wait_agent": {
-      "repo": "${AGENT_PRIVATE_REPO}",
-      "branch": "$(git -C "${AGENT_DIR}" rev-parse --abbrev-ref HEAD)",
-      "commit": "$(git -C "${AGENT_DIR}" rev-parse HEAD)"
-    },
-    "wait_web_next": {
-      "repo": "nimeng1222/wait-web-next",
-      "revision": "${web_revision}"
-    }
-  },
-  "toolchain": {
-    "go_wait_main": "${main_go_version}",
-    "go_wait_agent": "${agent_go_version}",
-    "node": "${node_version}",
-    "npm": "${npm_version}"
-  },
-  "release_routing": {
-    "canonical_wait_main_repo": "${MAIN_PRIVATE_REPO}",
-    "canonical_wait_agent_repo": "${AGENT_PRIVATE_REPO}",
-    "public_installer_repo": "${PUBLIC_RELEASE_REPO}"
-  },
-  "release_plan": {
-    "agent_release_required": ${agent_release_required_json},
-    "public_agent_tag": "${PUBLIC_AGENT_TAG}",
-    "main_version_reason": "${MAIN_VERSION_REASON}",
-    "agent_version_reason": "${AGENT_VERSION_REASON}"
-  }
-}
-EOF
+  jq -n \
+    --arg builder "release-unified.sh" \
+    --arg main_version "${MAIN_VERSION}" \
+    --arg agent_version "${AGENT_VERSION}" \
+    --arg main_repo "${MAIN_PRIVATE_REPO}" \
+    --arg main_branch "${main_branch}" \
+    --arg main_commit "${main_head}" \
+    --arg agent_repo "${AGENT_PRIVATE_REPO}" \
+    --arg agent_branch "${agent_branch}" \
+    --arg agent_commit "${agent_head}" \
+    --arg web_repo "nimeng1222/wait-web-next" \
+    --arg web_revision "${web_revision}" \
+    --arg go_wait_main "${main_go_version}" \
+    --arg go_wait_agent "${agent_go_version}" \
+    --arg node_version "${node_version}" \
+    --arg npm_version "${npm_version}" \
+    --arg public_repo "${PUBLIC_RELEASE_REPO}" \
+    --argjson agent_release_required "${agent_release_required_json}" \
+    --arg public_agent_tag "${PUBLIC_AGENT_TAG}" \
+    --arg main_version_reason "${MAIN_VERSION_REASON}" \
+    --arg agent_version_reason "${AGENT_VERSION_REASON}" \
+    '{
+      builder: $builder,
+      versions: {
+        wait_main: $main_version,
+        wait_agent: $agent_version
+      },
+      inputs: {
+        wait_main: {
+          repo: $main_repo,
+          branch: $main_branch,
+          commit: $main_commit
+        },
+        wait_agent: {
+          repo: $agent_repo,
+          branch: $agent_branch,
+          commit: $agent_commit
+        },
+        wait_web_next: {
+          repo: $web_repo,
+          revision: $web_revision
+        }
+      },
+      toolchain: {
+        go_wait_main: $go_wait_main,
+        go_wait_agent: $go_wait_agent,
+        node: $node_version,
+        npm: $npm_version
+      },
+      release_routing: {
+        canonical_wait_main_repo: $main_repo,
+        canonical_wait_agent_repo: $agent_repo,
+        public_installer_repo: $public_repo
+      },
+      release_plan: {
+        agent_release_required: $agent_release_required,
+        public_agent_tag: $public_agent_tag,
+        main_version_reason: $main_version_reason,
+        agent_version_reason: $agent_version_reason
+      }
+    }' > "${output_path}"
 }
 
 write_sha256sums() {
@@ -347,11 +388,16 @@ ensure_openssl_for_signing() {
   fi
 }
 
+file_perm_octal() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
+}
+
 validate_release_signing_key() {
   local derived_pubkey_path
   local trusted_pubkey_path
   local derived_normalized
   local trusted_normalized
+  local key_perm old_umask
 
   ensure_openssl_for_signing
 
@@ -359,13 +405,21 @@ validate_release_signing_key() {
     echo "ERROR: WAIT_RELEASE_SIGNING_KEY must point to an ECDSA private key PEM file" >&2
     exit 1
   fi
-  if [ ! -f "${RELEASE_SIGNING_KEY}" ]; then
-    echo "ERROR: release signing key not found: ${RELEASE_SIGNING_KEY}" >&2
+  if [ -L "${RELEASE_SIGNING_KEY}" ] || [ ! -f "${RELEASE_SIGNING_KEY}" ]; then
+    echo "ERROR: release signing key must be a regular non-symlink file: ${RELEASE_SIGNING_KEY}" >&2
+    exit 1
+  fi
+  key_perm="$(file_perm_octal "${RELEASE_SIGNING_KEY}" || true)"
+  if [[ ! "${key_perm}" =~ ^[0-7]{3,4}$ ]] || (( (8#${key_perm} & 077) != 0 )); then
+    echo "ERROR: release signing key ${RELEASE_SIGNING_KEY} must not be group/world accessible (got mode ${key_perm:-unknown}; run chmod 600)" >&2
     exit 1
   fi
 
+  old_umask="$(umask)"
+  umask 077
   derived_pubkey_path="$(mktemp)"
   trusted_pubkey_path="$(mktemp)"
+  umask "${old_umask}"
   if ! openssl pkey -in "${RELEASE_SIGNING_KEY}" -pubout -out "${derived_pubkey_path}" >/dev/null 2>&1; then
     rm -f "${derived_pubkey_path}" "${trusted_pubkey_path}"
     echo "ERROR: failed to derive public key from WAIT_RELEASE_SIGNING_KEY" >&2
@@ -384,9 +438,13 @@ validate_release_signing_key() {
 }
 
 generate_dry_run_signing_key() {
+  local old_umask
   ensure_openssl_for_signing
+  old_umask="$(umask)"
+  umask 077
   TEMP_RELEASE_SIGNING_KEY="$(mktemp "${TMPDIR:-/tmp}/wait-release-signing.XXXXXX")"
   chmod 600 "${TEMP_RELEASE_SIGNING_KEY}"
+  umask "${old_umask}"
   if ! openssl ecparam -name prime256v1 -genkey -noout -out "${TEMP_RELEASE_SIGNING_KEY}" >/dev/null 2>&1; then
     rm -f "${TEMP_RELEASE_SIGNING_KEY}"
     TEMP_RELEASE_SIGNING_KEY=""
@@ -529,7 +587,8 @@ AGENT_VERSION_LDFLAGS="${AGENT_VERSION#v}"
 # review-2026-07-27 H-2
 PUBLIC_AGENT_TAG="agent-${AGENT_VERSION}"
 MAIN_GIT_HASH="${MAIN_GIT_HASH:-$(git -C "${MAIN_DIR}" rev-parse --short HEAD)}"
-PUBLISH_RELEASES="${PUBLISH_RELEASES:-1}"
+# Safe dry-run default: set PUBLISH_RELEASES=1 explicitly to publish GitHub Releases.
+PUBLISH_RELEASES="${PUBLISH_RELEASES:-0}"
 ALLOW_RELEASE_CLOBBER="${ALLOW_RELEASE_CLOBBER:-0}"
 RELEASE_BUILD_ONLY="${RELEASE_BUILD_ONLY:-0}"
 
@@ -631,6 +690,11 @@ load_agent_targets() {
 # review-2026-08-17 P2-15: every release consumer uses this one manifest.
 load_agent_targets
 "${AGENT_DIR}/scripts/verify-release-targets.sh" --release-dir "${INSTALLER_DIR}"
+if [ -f "${INSTALLER_DIR}/wait-agent-targets.tsv" ] && \
+   ! cmp -s "${AGENT_TARGET_MANIFEST}" "${INSTALLER_DIR}/wait-agent-targets.tsv"; then
+  echo "ERROR: ${INSTALLER_DIR}/wait-agent-targets.tsv differs from ${AGENT_TARGET_MANIFEST}" >&2
+  exit 1
+fi
 
 validate_git_cleanliness "${MAIN_DIR}" "wait-main"
 validate_git_cleanliness "${AGENT_DIR}" "wait-agent-main"
@@ -691,16 +755,16 @@ if [ "${SKIP_QUALITY_GATE:-0}" != "1" ]; then
   printf '\n==> [0/6] Quality gate (go test/vet/staticcheck)\n'
 
   printf '  wait-main: go vet + go test\n'
-  (cd "${MAIN_DIR}" && go vet ./... && go test ./...)
+  (cd "${MAIN_DIR}" && env -u WAIT_RELEASE_SIGNING_KEY go vet ./... && env -u WAIT_RELEASE_SIGNING_KEY go test ./...)
 
   printf '  wait-agent-main: go vet + go test\n'
-  (cd "${AGENT_DIR}" && go vet ./... && go test ./...)
+  (cd "${AGENT_DIR}" && env -u WAIT_RELEASE_SIGNING_KEY go vet ./... && env -u WAIT_RELEASE_SIGNING_KEY go test ./...)
 
   # staticcheck 可选：未安装则跳过，已安装则强制通过。
   if command -v staticcheck >/dev/null 2>&1; then
     printf '  staticcheck (detected): running on both Go modules\n'
-    (cd "${MAIN_DIR}" && staticcheck ./...)
-    (cd "${AGENT_DIR}" && staticcheck ./...)
+    (cd "${MAIN_DIR}" && env -u WAIT_RELEASE_SIGNING_KEY staticcheck ./...)
+    (cd "${AGENT_DIR}" && env -u WAIT_RELEASE_SIGNING_KEY staticcheck ./...)
   else
     printf '  staticcheck: not installed, skipped (install with: go install honnef.co/go/tools/cmd/staticcheck@latest)\n'
   fi
@@ -716,13 +780,13 @@ if [ "${SKIP_WEB_BUILD:-0}" = "1" ]; then
     exit 1
   fi
 else
-  npm ci --prefix "${WEB_DIR}"
+  env -u WAIT_RELEASE_SIGNING_KEY npm ci --prefix "${WEB_DIR}"
   if [ "${SKIP_QUALITY_GATE:-0}" != "1" ]; then
     printf '  wait-web-next: lint + unit tests\n'
-    npm run lint --prefix "${WEB_DIR}"
-    npm run test:unit --prefix "${WEB_DIR}"
+    env -u WAIT_RELEASE_SIGNING_KEY npm run lint --prefix "${WEB_DIR}"
+    env -u WAIT_RELEASE_SIGNING_KEY npm run test:unit --prefix "${WEB_DIR}"
   fi
-  npm run build --prefix "${WEB_DIR}"
+  env -u WAIT_RELEASE_SIGNING_KEY npm run build --prefix "${WEB_DIR}"
 fi
 
 printf '\n==> [2/6] Build wait-main in staging workspace\n'
@@ -739,7 +803,9 @@ if [ ! -f "${MAIN_THEME_DIST_DIR}/index.html" ]; then
   exit 1
 fi
 
-printf '\n==> [3/6] Build wait-main binaries\n'
+printf '\n==> [3/6] Build wait-main binaries (parallel)\n'
+MAIN_BUILD_PIDS=()
+MAIN_BUILD_NAMES=()
 for target in "${MAIN_TARGETS[@]}"; do
   GOOS="${target%% *}"
   GOARCH="${target##* }"
@@ -750,25 +816,62 @@ for target in "${MAIN_TARGETS[@]}"; do
     arm64) ZIG_TARGET="aarch64-linux-musl" ;;
     *) ZIG_TARGET="${GOARCH}-linux-musl" ;;
   esac
+  ZIG_LOCAL_CACHE="${STAGING_ROOT}/zig-cache-${GOOS}-${GOARCH}"
+  mkdir -p "${ZIG_LOCAL_CACHE}"
   (
     cd "${MAIN_STAGING_DIR}"
-    env GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=1 CC="zig cc -target ${ZIG_TARGET}" \
-      go build -trimpath -ldflags="-X github.com/wait/wait/utils.CurrentVersion=${MAIN_VERSION_LDFLAGS} -X github.com/wait/wait/utils.VersionHash=${MAIN_GIT_HASH}" -o "${MAIN_BUILD_DIR}/${BIN_NAME}" .
-  )
-  chmod +x "${MAIN_BUILD_DIR}/${BIN_NAME}"
+    env -u WAIT_RELEASE_SIGNING_KEY \
+      GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=1 \
+      ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE}" \
+      CC="zig cc -target ${ZIG_TARGET}" \
+      go build -trimpath -ldflags="-s -w -X github.com/wait/wait/utils.CurrentVersion=${MAIN_VERSION_LDFLAGS} -X github.com/wait/wait/utils.VersionHash=${MAIN_GIT_HASH}" \
+      -o "${MAIN_BUILD_DIR}/${BIN_NAME}" .
+  ) &
+  MAIN_BUILD_PIDS+=("$!")
+  MAIN_BUILD_NAMES+=("${BIN_NAME}")
 done
+main_build_failed=0
+for idx in "${!MAIN_BUILD_PIDS[@]}"; do
+  if ! wait "${MAIN_BUILD_PIDS[$idx]}"; then
+    echo "ERROR: failed building ${MAIN_BUILD_NAMES[$idx]}" >&2
+    main_build_failed=1
+  else
+    chmod +x "${MAIN_BUILD_DIR}/${MAIN_BUILD_NAMES[$idx]}"
+  fi
+done
+if [ "${main_build_failed}" -ne 0 ]; then
+  exit 1
+fi
 
-printf '\n==> [4/6] Build wait-agent binaries\n'
+printf '\n==> [4/6] Build wait-agent binaries (parallel)\n'
 (
   cd "${AGENT_DIR}"
   rm -rf build
   mkdir -p build
+  AGENT_BUILD_PIDS=()
+  AGENT_BUILD_NAMES=()
   for target in "${AGENT_TARGETS[@]}"; do
     IFS='|' read -r GOOS GOARCH BIN_NAME _installer <<< "$target"
     echo "Building ${BIN_NAME}"
-    env GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=0 \
-      go build -trimpath -ldflags="-X github.com/wait/wait-agent/update.CurrentVersion=${AGENT_VERSION_LDFLAGS}" -o "./build/${BIN_NAME}" .
+    (
+      env -u WAIT_RELEASE_SIGNING_KEY \
+        GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=0 \
+        go build -trimpath -ldflags="-s -w -X github.com/wait/wait-agent/update.CurrentVersion=${AGENT_VERSION_LDFLAGS}" \
+        -o "./build/${BIN_NAME}" .
+    ) &
+    AGENT_BUILD_PIDS+=("$!")
+    AGENT_BUILD_NAMES+=("${BIN_NAME}")
   done
+  agent_build_failed=0
+  for idx in "${!AGENT_BUILD_PIDS[@]}"; do
+    if ! wait "${AGENT_BUILD_PIDS[$idx]}"; then
+      echo "ERROR: failed building ${AGENT_BUILD_NAMES[$idx]}" >&2
+      agent_build_failed=1
+    fi
+  done
+  if [ "${agent_build_failed}" -ne 0 ]; then
+    exit 1
+  fi
 )
 cp -R "${AGENT_DIR}/build/." "${AGENT_BUILD_DIR}/"
 

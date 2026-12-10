@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="${ROOT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${ROOT_DIR:-}" ]]; then
+  if [[ -d "${SCRIPT_DIR}/wait-main" ]]; then
+    ROOT_DIR="${SCRIPT_DIR}"
+  elif [[ -d "${SCRIPT_DIR}/../wait-main" ]]; then
+    ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+  else
+    ROOT_DIR="${SCRIPT_DIR}"
+  fi
+fi
 
 run_step() {
   local name="$1"
@@ -9,6 +18,15 @@ run_step() {
   echo ""
   echo "===== ${name} ====="
   "$@"
+}
+
+run_in_dir() {
+  local dir="$1"
+  shift
+  (
+    cd "$dir"
+    "$@"
+  )
 }
 
 require_dir() {
@@ -27,6 +45,43 @@ require_executable() {
     echo "        Install with: $install_hint" >&2
     exit 1
   fi
+}
+
+check_root_wrapper() {
+  local wrapper_path="$1"
+  local target_rel="$2"
+  local mode="$3"
+
+  if [[ ! -f "$wrapper_path" || -L "$wrapper_path" ]]; then
+    echo "[ERROR] Missing or invalid root wrapper: $wrapper_path" >&2
+    return 1
+  fi
+  if [[ ! -f "${ROOT_DIR}/${target_rel}" ]]; then
+    echo "[ERROR] Missing canonical script: ${ROOT_DIR}/${target_rel}" >&2
+    return 1
+  fi
+  case "$mode" in
+    exec)
+      if [[ ! -x "$wrapper_path" ]]; then
+        echo "[ERROR] Root exec wrapper is not executable: $wrapper_path" >&2
+        return 1
+      fi
+      if ! grep -Fq "exec \"\${ROOT_DIR}/${target_rel}\" \"\$@\"" "$wrapper_path"; then
+        echo "[ERROR] Root wrapper ${wrapper_path} must delegate via exec to ${target_rel}" >&2
+        return 1
+      fi
+      ;;
+    source)
+      if ! grep -Fq "source " "$wrapper_path" || ! grep -Fq "/${target_rel}" "$wrapper_path"; then
+        echo "[ERROR] Root wrapper ${wrapper_path} must delegate via source to ${target_rel}" >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "[ERROR] Unsupported wrapper mode: $mode" >&2
+      return 1
+      ;;
+  esac
 }
 
 check_action_pins() {
@@ -84,8 +139,8 @@ if [[ "$actionlint_version" != *"v1.7.7"* ]]; then
 fi
 
 # review-2026-08-17 P2-2: record the exact local toolchain used by the gate.
-run_step "toolchain: wait-main Go" bash -c "cd '${ROOT_DIR}/wait-main' && go version"
-run_step "toolchain: wait-agent-main Go" bash -c "cd '${ROOT_DIR}/wait-agent-main' && go version"
+run_step "toolchain: wait-main Go" run_in_dir "${ROOT_DIR}/wait-main" go version
+run_step "toolchain: wait-agent-main Go" run_in_dir "${ROOT_DIR}/wait-agent-main" go version
 run_step "toolchain: govulncheck" "$GOVULNCHECK_BIN" -version
 run_step "toolchain: Node" node --version
 run_step "toolchain: npm" npm --version
@@ -127,6 +182,7 @@ installer_scripts=(
   "${ROOT_DIR}/wait-agent-main/scripts/verify-release-targets.sh"
   "${ROOT_DIR}/wait-release/install-wait.sh"
   "${ROOT_DIR}/wait-release/install-agent.sh"
+  "${ROOT_DIR}/wait-release/quality-check.sh"
   "${ROOT_DIR}/wait-release/release-unified.sh"
   "${ROOT_DIR}/wait-release/release-version-plan.sh"
   "${ROOT_DIR}/wait-release/publish-release-output.sh"
@@ -146,22 +202,22 @@ done
 for installer_script in "${installer_scripts[@]}"; do
   run_step "installers: bash syntax ${installer_script}" bash -n "$installer_script"
 done
-run_step "quality gate: canonical script copy" diff "${ROOT_DIR}/quality-check.sh" "${ROOT_DIR}/wait-release/quality-check.sh"
 run_step \
   "installers: canonical wait installer copy" \
-  diff \
+  diff -u \
   "${ROOT_DIR}/wait-main/install-wait.sh" \
   "${ROOT_DIR}/wait-release/install-wait.sh"
 run_step \
-  "release: unified script copy" \
-  diff \
-  "${ROOT_DIR}/release-unified.sh" \
-  "${ROOT_DIR}/wait-release/release-unified.sh"
-run_step \
-  "release: version plan script copy" \
-  diff \
-  "${ROOT_DIR}/release-version-plan.sh" \
-  "${ROOT_DIR}/wait-release/release-version-plan.sh"
+  "release: canonical agent target manifest copy" \
+  diff -u \
+  "${ROOT_DIR}/wait-agent-main/update/release-targets.tsv" \
+  "${ROOT_DIR}/wait-release/wait-agent-targets.tsv"
+run_step "quality gate: root thin wrapper" \
+  check_root_wrapper "${ROOT_DIR}/quality-check.sh" "wait-release/quality-check.sh" exec
+run_step "release: root unified thin wrapper" \
+  check_root_wrapper "${ROOT_DIR}/release-unified.sh" "wait-release/release-unified.sh" exec
+run_step "release: root version plan thin wrapper" \
+  check_root_wrapper "${ROOT_DIR}/release-version-plan.sh" "wait-release/release-version-plan.sh" source
 run_step "installers: legacy agent compatibility help" \
   "${ROOT_DIR}/wait-agent-main/install.sh" --help
 run_step "release: Agent target manifest consistency" \
@@ -176,39 +232,37 @@ run_step "installers: wait installer agent-uninstall menu convergence smoke" \
   "${ROOT_DIR}/wait-release/tests/install-wait-smoke.sh"
 
 # Preserve the selected PATH/toolchain in subprocesses (review-2026-09-20 R11).
-# Backend (wait-main)
-run_step "wait-main: go test" bash -c "cd '${ROOT_DIR}/wait-main' && go test ./..."
-run_step "wait-main: go test -race" bash -c "cd '${ROOT_DIR}/wait-main' && go test -race ./..."
-run_step "wait-main: go vet" bash -c "cd '${ROOT_DIR}/wait-main' && go vet ./..."
-run_step "wait-main: govulncheck" bash -c "cd '${ROOT_DIR}/wait-main' && '${GOVULNCHECK_BIN}' ./..."
+# Backend (wait-main) — single race-enabled pass avoids redundant non-race run.
+run_step "wait-main: go test -race" run_in_dir "${ROOT_DIR}/wait-main" go test -race ./...
+run_step "wait-main: go vet" run_in_dir "${ROOT_DIR}/wait-main" go vet ./...
+run_step "wait-main: govulncheck" run_in_dir "${ROOT_DIR}/wait-main" "$GOVULNCHECK_BIN" ./...
 
-# Agent (wait-agent-main)
-run_step "wait-agent-main: go test" bash -c "cd '${ROOT_DIR}/wait-agent-main' && go test ./..."
-run_step "wait-agent-main: go test -race" bash -c "cd '${ROOT_DIR}/wait-agent-main' && go test -race ./..."
-run_step "wait-agent-main: go vet" bash -c "cd '${ROOT_DIR}/wait-agent-main' && go vet ./..."
-run_step "wait-agent-main: govulncheck" bash -c "cd '${ROOT_DIR}/wait-agent-main' && '${GOVULNCHECK_BIN}' ./..."
+# Agent (wait-agent-main) — single race-enabled pass avoids redundant non-race run.
+run_step "wait-agent-main: go test -race" run_in_dir "${ROOT_DIR}/wait-agent-main" go test -race ./...
+run_step "wait-agent-main: go vet" run_in_dir "${ROOT_DIR}/wait-agent-main" go vet ./...
+run_step "wait-agent-main: govulncheck" run_in_dir "${ROOT_DIR}/wait-agent-main" "$GOVULNCHECK_BIN" ./...
 
 # Frontend (wait-web-next)
 # review-2026-08-17 P3-15: audit both the shipped graph and the complete build/test graph.
-run_step "wait-web-next: npm ci" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm ci --silent"
-run_step "wait-web-next: npm audit (production)" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm audit --omit=dev --audit-level=high"
-run_step "wait-web-next: npm audit (all)" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm audit --audit-level=moderate"
-run_step "wait-web-next: npm run test:unit" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run test:unit"
-run_step "wait-web-next: npm run build" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run build"
+run_step "wait-web-next: npm ci" run_in_dir "${ROOT_DIR}/wait-web-next" npm ci --silent
+run_step "wait-web-next: npm audit (production)" run_in_dir "${ROOT_DIR}/wait-web-next" npm audit --omit=dev --audit-level=high
+run_step "wait-web-next: npm audit (all)" run_in_dir "${ROOT_DIR}/wait-web-next" npm audit --audit-level=moderate
+run_step "wait-web-next: npm run test:unit" run_in_dir "${ROOT_DIR}/wait-web-next" npm run test:unit
+run_step "wait-web-next: npm run build" run_in_dir "${ROOT_DIR}/wait-web-next" npm run build
 run_step "wait-main: embedded frontend dist sync" \
   diff -u "${ROOT_DIR}/wait-web-next/dist/index.html" "${ROOT_DIR}/wait-main/public/defaultTheme/dist/index.html"
-run_step "wait-web-next: npm run lint" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run lint"
-run_step "wait-web-next: npm run test:e2e" bash -c "cd '${ROOT_DIR}/wait-web-next' && npm run test:e2e"
+run_step "wait-web-next: npm run lint" run_in_dir "${ROOT_DIR}/wait-web-next" npm run lint
+run_step "wait-web-next: npm run test:e2e" run_in_dir "${ROOT_DIR}/wait-web-next" npm run test:e2e
 
 # Marketing site (wait-website)
 #
 # 之前完全不在质量门禁里（review-2026-07-26）：它没有 test/lint 脚本，但 build
 # 里的 `tsc -b` 至少能挡住类型错误。目录不存在时跳过，保持脚本在精简 checkout 下可用。
 if [[ -d "${ROOT_DIR}/wait-website" ]]; then
-  run_step "wait-website: npm ci" bash -c "cd '${ROOT_DIR}/wait-website' && npm ci --silent"
-  run_step "wait-website: npm audit (production)" bash -c "cd '${ROOT_DIR}/wait-website' && npm audit --omit=dev --audit-level=high"
-  run_step "wait-website: npm audit (all)" bash -c "cd '${ROOT_DIR}/wait-website' && npm audit --audit-level=moderate"
-  run_step "wait-website: npm run build" bash -c "cd '${ROOT_DIR}/wait-website' && npm run build"
+  run_step "wait-website: npm ci" run_in_dir "${ROOT_DIR}/wait-website" npm ci --silent
+  run_step "wait-website: npm audit (production)" run_in_dir "${ROOT_DIR}/wait-website" npm audit --omit=dev --audit-level=high
+  run_step "wait-website: npm audit (all)" run_in_dir "${ROOT_DIR}/wait-website" npm audit --audit-level=moderate
+  run_step "wait-website: npm run build" run_in_dir "${ROOT_DIR}/wait-website" npm run build
 else
   echo ""
   echo "===== wait-website: skipped (directory not present) ====="

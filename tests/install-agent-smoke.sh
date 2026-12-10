@@ -19,7 +19,7 @@ fail() {
 assert_file_contains() {
     local file_path="$1"
     local expected="$2"
-    if ! grep -Fq "$expected" "$file_path"; then
+    if ! grep -Fq -- "$expected" "$file_path"; then
         fail "${file_path} does not contain expected text: ${expected}"
     fi
 }
@@ -27,9 +27,34 @@ assert_file_contains() {
 assert_file_not_contains() {
     local file_path="$1"
     local unexpected="$2"
-    if grep -Fq "$unexpected" "$file_path"; then
+    if grep -Fq -- "$unexpected" "$file_path"; then
         fail "${file_path} must not contain text: ${unexpected}"
     fi
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+sign_mock_asset() {
+    local asset_path="$1"
+    printf 'mock-sig:%s\n' "$(sha256_of "$asset_path")" > "${asset_path}.sig"
+}
+
+write_update_manifest() {
+    local dest_path="$1"
+    local version="$2"
+    local sequence="$3"
+    local target_filename="$4"
+    local target_len="$5"
+    local target_sha="$6"
+    printf '{"repository":"nimeng1222/wait-release","schema":"wait-agent-update/v1","sequence":%s,"tag":"agent-%s","targets":[{"filename":"%s","length":%s,"sha256":"%s","target":"linux/amd64"}],"version":"%s"}\n' \
+        "$sequence" "$version" "$target_filename" "$target_len" "$target_sha" "$version" > "$dest_path"
+    sign_mock_asset "$dest_path"
 }
 
 write_mock_commands() {
@@ -60,6 +85,9 @@ done
 [[ -n "$output_path" && -n "$url" ]]
 asset_name="${url##*/}"
 printf '%s\n' "$asset_name" >> "$MOCK_DOWNLOAD_LOG"
+if [[ -n "${MOCK_DOWNLOAD_PATH_LOG:-}" ]]; then
+    printf '%s\n' "$output_path" >> "$MOCK_DOWNLOAD_PATH_LOG"
+fi
 cp "${MOCK_RELEASE_ASSET_DIR}/${asset_name}" "$output_path"
 EOF
 
@@ -70,11 +98,29 @@ if [[ "${1:-}" != "dgst" || "${2:-}" != "-sha256" || "${3:-}" != "-verify" ]]; t
     printf 'unexpected openssl command: %s\n' "$*" >&2
     exit 1
 fi
+pubkey_path="${4:-}"
 signature_path="${6:-}"
 file_path="${7:-}"
-[[ -s "$signature_path" && -s "$file_path" ]]
+[[ -s "$pubkey_path" && -s "$signature_path" && -s "$file_path" ]]
+grep -Fq 'BEGIN PUBLIC KEY' "$pubkey_path"
+if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$file_path" | awk '{print $1}')"
+else
+    actual_sha="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+fi
+expected_sig="mock-sig:${actual_sha}"
+actual_sig="$(tr -d '\r\n' < "$signature_path")"
+if [[ "$actual_sig" != "$expected_sig" ]]; then
+    printf 'mock signature mismatch for %s\n' "$file_path" >&2
+    exit 1
+fi
+if [[ -n "${MOCK_OPENSSL_PATH_LOG:-}" ]]; then
+    printf '%s\n' "$file_path" >> "$MOCK_OPENSSL_PATH_LOG"
+fi
 if head -n 1 "$file_path" | grep -Fq $'schema\tos\tarch\tfilename'; then
     printf 'wait-agent-targets.tsv\n' >> "$MOCK_SIGNATURE_LOG"
+elif grep -Fq '"wait-agent-update/v1"' "$file_path"; then
+    printf 'wait-agent-update.json\n' >> "$MOCK_SIGNATURE_LOG"
 else
     printf '%s\n' "$(basename "$file_path")" >> "$MOCK_SIGNATURE_LOG"
 fi
@@ -84,32 +130,59 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 command_name="${1:-}"
+if [[ -n "${MOCK_SYSTEMCTL_LOG:-}" ]]; then
+    printf '%s\n' "$*" >> "$MOCK_SYSTEMCTL_LOG"
+fi
 active_path="${MOCK_SYSTEMCTL_STATE_DIR}/active"
 enabled_path="${MOCK_SYSTEMCTL_STATE_DIR}/enabled"
 restart_count_path="${MOCK_SYSTEMCTL_STATE_DIR}/restart-count"
 pid=4242
 
+require_double_dash() {
+    local found=0 arg
+    for arg in "$@"; do
+        if [[ "$arg" == "--" ]]; then
+            found=1
+            break
+        fi
+    done
+    if [[ "$found" != "1" ]]; then
+        printf 'systemctl %s missing -- separator before unit argument: %s\n' "$command_name" "$*" >&2
+        exit 1
+    fi
+}
+
 case "$command_name" in
-    list-units|daemon-reload|reset-failed)
+    list-units|daemon-reload)
+        exit 0
+        ;;
+    reset-failed)
+        require_double_dash "$@"
         exit 0
         ;;
     is-active)
+        require_double_dash "$@"
         [[ -f "$active_path" ]]
         ;;
     is-enabled)
+        require_double_dash "$@"
         [[ -f "$enabled_path" ]]
         ;;
     enable)
+        require_double_dash "$@"
         : > "$enabled_path"
         ;;
     disable)
+        require_double_dash "$@"
         rm -f "$enabled_path"
         ;;
     stop)
+        require_double_dash "$@"
         rm -f "$active_path"
         rm -rf "${MOCK_PROC_ROOT:?}/${pid}"
         ;;
     restart)
+        require_double_dash "$@"
         restart_count=0
         if [[ -f "$restart_count_path" ]]; then
             restart_count="$(<"$restart_count_path")"
@@ -132,6 +205,7 @@ case "$command_name" in
             "$AGENT_ENDPOINT" "$AGENT_TOKEN" > "${MOCK_PROC_ROOT}/${pid}/environ"
         ;;
     show)
+        require_double_dash "$@"
         if [[ -f "$active_path" ]]; then
             printf '%s\n' "$pid"
         else
@@ -166,18 +240,26 @@ new_case() {
     NEW_BINARY="${CASE_ROOT}/new-agent"
     RELEASE_ASSET_DIR="${CASE_ROOT}/release-assets"
     DOWNLOAD_LOG="${CASE_ROOT}/downloads.log"
+    DOWNLOAD_PATH_LOG="${CASE_ROOT}/download-paths.log"
     SIGNATURE_LOG="${CASE_ROOT}/signatures.log"
+    OPENSSL_PATH_LOG="${CASE_ROOT}/openssl-paths.log"
+    SYSTEMCTL_LOG="${CASE_ROOT}/systemctl.log"
     CHOWN_LOG="${CASE_ROOT}/chown.log"
     mkdir -p "$SYSTEMD_DIR" "$PROC_ROOT" "$STATE_DIR" "$RELEASE_ASSET_DIR"
     printf '#!/bin/sh\n# new signed agent\nexit 0\n' > "$NEW_BINARY"
     chmod +x "$NEW_BINARY"
     cp "$NEW_BINARY" "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64"
-    sha256sum "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64" | awk '{print $1}' \
-        > "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64.sha256"
-    printf 'mock binary signature\n' > "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64.sig"
+    local bin_sha bin_len
+    bin_sha="$(sha256_of "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64")"
+    bin_len="$(wc -c < "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64" | tr -d '[:space:]')"
+    printf '%s\n' "$bin_sha" > "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64.sha256"
+    sign_mock_asset "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64"
     cp "${ROOT_DIR}/../wait-agent-main/update/release-targets.tsv" \
         "${RELEASE_ASSET_DIR}/wait-agent-targets.tsv"
-    printf 'mock manifest signature\n' > "${RELEASE_ASSET_DIR}/wait-agent-targets.tsv.sig"
+    sign_mock_asset "${RELEASE_ASSET_DIR}/wait-agent-targets.tsv"
+    write_update_manifest \
+        "${RELEASE_ASSET_DIR}/wait-agent-update.json" \
+        "v0.1.80" "1000080" "wait-agent-linux-amd64" "$bin_len" "$bin_sha"
     write_mock_commands "$MOCK_BIN"
 }
 
@@ -217,7 +299,10 @@ run_installer() {
         WAIT_AGENT_RELEASE_REPO_URL="https://release.test/releases" \
         MOCK_RELEASE_ASSET_DIR="$RELEASE_ASSET_DIR" \
         MOCK_DOWNLOAD_LOG="$DOWNLOAD_LOG" \
+        MOCK_DOWNLOAD_PATH_LOG="$DOWNLOAD_PATH_LOG" \
         MOCK_SIGNATURE_LOG="$SIGNATURE_LOG" \
+        MOCK_OPENSSL_PATH_LOG="$OPENSSL_PATH_LOG" \
+        MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
         MOCK_CHOWN_LOG="$CHOWN_LOG" \
         MOCK_SYSTEMCTL_STATE_DIR="$STATE_DIR" \
         MOCK_PROC_ROOT="$PROC_ROOT" \
@@ -240,6 +325,7 @@ run_uninstaller() {
         WAIT_AGENT_INSTALLER_LEGACY_ETC_DIR="${CASE_ROOT}/legacy-etc" \
         WAIT_AGENT_RELEASE_REPO_URL="https://release.test/releases" \
         MOCK_SYSTEMCTL_STATE_DIR="$STATE_DIR" \
+        MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
         MOCK_PROC_ROOT="$PROC_ROOT" \
         "$INSTALLER" \
         --uninstall \
@@ -252,13 +338,25 @@ test_first_install() {
     cmp "$NEW_BINARY" "${INSTALL_DIR}/agent"
     assert_file_contains "${INSTALL_DIR}/wait-agent.env" 'AGENT_ENDPOINT="https://first.example"'
     assert_file_contains "${INSTALL_DIR}/wait-agent.env" 'AGENT_TOKEN="first-token"'
+    assert_file_contains "${INSTALL_DIR}/agent.update_state.json" '"highest_sequence":1000080'
+    assert_file_contains "${INSTALL_DIR}/agent.update_state.json" '"version":"v0.1.80"'
+    [[ -d "${CASE_ROOT}/legacy-state" ]] || fail "AGENT_DATA_DIR was not created"
+    local state_mode
+    state_mode="$(stat -c '%a' "${CASE_ROOT}/legacy-state" 2>/dev/null || stat -f '%Lp' "${CASE_ROOT}/legacy-state")"
+    [[ "$state_mode" == "700" ]] || fail "AGENT_DATA_DIR mode expected 700, got ${state_mode}"
     [[ -f "${STATE_DIR}/active" && -f "${STATE_DIR}/enabled" ]]
     [[ "$(<"${STATE_DIR}/restart-count")" == "1" ]]
     assert_file_contains "$DOWNLOAD_LOG" 'wait-agent-targets.tsv'
     assert_file_contains "$DOWNLOAD_LOG" 'wait-agent-targets.tsv.sig'
+    assert_file_contains "$DOWNLOAD_LOG" 'wait-agent-update.json'
+    assert_file_contains "$DOWNLOAD_LOG" 'wait-agent-update.json.sig'
     assert_file_contains "$DOWNLOAD_LOG" 'wait-agent-linux-amd64'
     assert_file_contains "$SIGNATURE_LOG" 'wait-agent-targets.tsv'
+    assert_file_contains "$SIGNATURE_LOG" 'wait-agent-update.json'
     assert_file_contains "$SIGNATURE_LOG" '.agent.download.'
+    # Option 1A: no download or signature verification may ever write into INSTALL_DIR.
+    assert_file_not_contains "$DOWNLOAD_PATH_LOG" "$INSTALL_DIR"
+    assert_file_not_contains "$OPENSSL_PATH_LOG" "$INSTALL_DIR"
 }
 
 test_upgrade() {
@@ -272,6 +370,12 @@ test_upgrade() {
         fail "upgrade retained the old unit file"
     fi
     [[ "$(<"${STATE_DIR}/restart-count")" == "1" ]]
+    # Option 1A: active service must be stopped before replacing files and restarting.
+    local stop_line restart_line
+    stop_line="$(grep -n '^stop -- wait-agent\.service$' "$SYSTEMCTL_LOG" | head -n 1 | cut -d: -f1)"
+    restart_line="$(grep -n '^restart -- wait-agent\.service$' "$SYSTEMCTL_LOG" | head -n 1 | cut -d: -f1)"
+    [[ -n "$stop_line" && -n "$restart_line" && "$stop_line" -lt "$restart_line" ]] \
+        || fail "upgrade did not stop active service before restart"
 }
 
 test_credential_rotation_restarts() {
@@ -300,6 +404,7 @@ test_health_failure_rolls_back() {
     cmp "${CASE_ROOT}/expected-old-agent" "${INSTALL_DIR}/agent"
     cmp "${CASE_ROOT}/expected-old-env" "${INSTALL_DIR}/wait-agent.env"
     cmp "${CASE_ROOT}/expected-old-unit" "${SYSTEMD_DIR}/wait-agent.service"
+    [[ ! -e "${INSTALL_DIR}/agent.update_state.json" ]] || fail "rollback did not remove newly created update state"
     [[ -f "${STATE_DIR}/active" && -f "${STATE_DIR}/enabled" ]]
     [[ "$(<"${STATE_DIR}/restart-count")" == "2" ]]
     if find "$CASE_ROOT" -name '*.rollback.*' -print -quit | grep -q .; then
@@ -317,10 +422,11 @@ test_special_character_serialization() {
         'AGENT_ENDPOINT="https://special.example/a path?x=<node>&q=\"quoted\""'
     assert_file_contains "${INSTALL_DIR}/wait-agent.env" \
         'AGENT_TOKEN="token with spaces \"quotes\" \\ backslash <xml>&"'
+    assert_file_contains "${SYSTEMD_DIR}/wait-agent.service" "Environment=AGENT_STATE_DIR=${CASE_ROOT}/legacy-state"
     assert_file_contains "${SYSTEMD_DIR}/wait-agent.service" "EnvironmentFile=-${INSTALL_DIR}/wait-agent.env"
     assert_file_contains "${SYSTEMD_DIR}/wait-agent.service" "WorkingDirectory=${INSTALL_DIR}"
     assert_file_contains "${SYSTEMD_DIR}/wait-agent.service" "ExecStart=\"${INSTALL_DIR}/agent\""
-    assert_file_contains "${SYSTEMD_DIR}/wait-agent.service" "ReadWritePaths=\"${INSTALL_DIR}\""
+    assert_file_contains "${SYSTEMD_DIR}/wait-agent.service" "ReadWritePaths=\"${INSTALL_DIR}\" \"${CASE_ROOT}/legacy-state\""
     assert_file_not_contains "${SYSTEMD_DIR}/wait-agent.service" 'EnvironmentFile=-"'
     assert_file_not_contains "${SYSTEMD_DIR}/wait-agent.service" 'WorkingDirectory="'
 
@@ -347,6 +453,7 @@ run_installer_with_args() {
         MOCK_RELEASE_ASSET_DIR="$RELEASE_ASSET_DIR" \
         MOCK_DOWNLOAD_LOG="$DOWNLOAD_LOG" \
         MOCK_SIGNATURE_LOG="$SIGNATURE_LOG" \
+        MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
         MOCK_CHOWN_LOG="$CHOWN_LOG" \
         MOCK_SYSTEMCTL_STATE_DIR="$STATE_DIR" \
         MOCK_PROC_ROOT="$PROC_ROOT" \
@@ -385,7 +492,7 @@ test_rejects_unsafe_install_dir_and_home_paths() {
     done
 
     local bad_svc
-    for bad_svc in 'bad%svc' 'bad svc' 'bad"svc' '../evil' 'wait..agent'; do
+    for bad_svc in 'bad%svc' 'bad svc' 'bad"svc' '../evil' 'wait..agent' '-evil' '--version' '.hidden'; do
         if run_installer_with_args "$INSTALL_DIR" "$bad_svc" > "${CASE_ROOT}/reject.log" 2>&1; then
             fail "installer accepted unsafe SERVICE_NAME: ${bad_svc}"
         fi
@@ -401,6 +508,7 @@ test_unit_hardening() {
     local unit="${SYSTEMD_DIR}/wait-agent.service"
     local directive
     for directive in \
+        "Environment=AGENT_STATE_DIR=${CASE_ROOT}/legacy-state" \
         'ProtectSystem=strict' \
         'NoNewPrivileges=true' \
         'User=wait-agent' \
@@ -421,12 +529,12 @@ test_unit_hardening() {
     do
         assert_file_contains "$unit" "$directive"
     done
-    assert_file_contains "$unit" "ReadWritePaths=\"${INSTALL_DIR}\""
+    assert_file_contains "$unit" "ReadWritePaths=\"${INSTALL_DIR}\" \"${CASE_ROOT}/legacy-state\""
     if [[ "$(grep -c '^ReadWritePaths=' "$unit")" != "1" ]]; then
         fail "unit must declare exactly one ReadWritePaths"
     fi
-    if grep -Eq 'ProtectSystem=full|var/lib' "$unit"; then
-        fail "unit must not use ProtectSystem=full or reference var/lib"
+    if grep -Eq 'ProtectSystem=full' "$unit"; then
+        fail "unit must not use ProtectSystem=full"
     fi
 }
 
@@ -486,15 +594,19 @@ test_nonroot_chown_and_rollback_metadata() {
     MOCK_RUNTIME_USER=wait-agent MOCK_RUNTIME_GROUP=wait-agent \
         run_installer "https://nonroot.example" "nonroot-token" > "${CASE_ROOT}/installer.log" 2>&1
 
-    assert_file_contains "$CHOWN_LOG" "wait-agent:wait-agent ${INSTALL_DIR} ${INSTALL_DIR}/agent"
-    assert_file_contains "$CHOWN_LOG" "wait-agent:wait-agent ${INSTALL_DIR}/agent.prev"
-    assert_file_contains "$CHOWN_LOG" "wait-agent:wait-agent ${INSTALL_DIR}/agent.pending_update"
-    assert_file_contains "$CHOWN_LOG" "wait-agent:wait-agent ${INSTALL_DIR}/agent.update_state.json"
-    assert_file_contains "$CHOWN_LOG" "wait-agent:wait-agent ${INSTALL_DIR}/agent.failed_update.json"
-    assert_file_contains "$CHOWN_LOG" "wait-agent:wait-agent ${INSTALL_DIR}/auto-discovery.json"
+    assert_file_contains "$CHOWN_LOG" "-h wait-agent:wait-agent ${INSTALL_DIR} ${INSTALL_DIR}/agent"
+    assert_file_contains "$CHOWN_LOG" "-h wait-agent:wait-agent ${CASE_ROOT}/legacy-state"
+    assert_file_contains "$CHOWN_LOG" "-h wait-agent:wait-agent ${INSTALL_DIR}/agent.prev"
+    assert_file_contains "$CHOWN_LOG" "-h wait-agent:wait-agent ${INSTALL_DIR}/agent.pending_update"
+    assert_file_contains "$CHOWN_LOG" "-h wait-agent:wait-agent ${INSTALL_DIR}/agent.update_state.json"
+    assert_file_contains "$CHOWN_LOG" "-h wait-agent:wait-agent ${INSTALL_DIR}/agent.failed_update.json"
+    assert_file_contains "$CHOWN_LOG" "-h wait-agent:wait-agent ${INSTALL_DIR}/auto-discovery.json"
     assert_file_not_contains "$CHOWN_LOG" "${INSTALL_DIR}/wait-agent.env"
+    if grep -Ev '^-h ' "$CHOWN_LOG" | grep -q .; then
+        fail "found chown invocation without -h flag in ${CHOWN_LOG}"
+    fi
 
-    # Rollback must restore directory mode and state-file ownership.
+    # Rollback must restore directory mode and state-file ownership using chown -h.
     new_case nonroot-rollback
     seed_existing_install
     chmod 755 "$INSTALL_DIR"
@@ -512,8 +624,106 @@ test_nonroot_chown_and_rollback_metadata() {
     [[ "$restored_mode" == "755" ]] || fail "rollback did not restore install dir mode (got ${restored_mode})"
     local orig_owner
     orig_owner="$(stat -c '%u:%g' "$INSTALL_DIR" 2>/dev/null || stat -f '%u:%g' "$INSTALL_DIR")"
-    assert_file_contains "$CHOWN_LOG" "${orig_owner} ${INSTALL_DIR}"
-    assert_file_contains "$CHOWN_LOG" "${orig_owner} ${INSTALL_DIR}/agent.prev"
+    assert_file_contains "$CHOWN_LOG" "-h ${orig_owner} ${INSTALL_DIR}"
+    assert_file_contains "$CHOWN_LOG" "-h ${orig_owner} ${INSTALL_DIR}/agent.prev"
+    if grep -Ev '^-h ' "$CHOWN_LOG" | grep -q .; then
+        fail "found rollback chown invocation without -h flag in ${CHOWN_LOG}"
+    fi
+}
+
+test_rejects_tampered_update_manifest() {
+    # 1. Unsigned/tampered wait-agent-update.json (bad .sig) must fail before touching INSTALL_DIR.
+    new_case tampered-manifest-sig
+    seed_existing_install
+    cp "${INSTALL_DIR}/agent" "${CASE_ROOT}/expected-old-agent"
+    printf ' ' >> "${RELEASE_ASSET_DIR}/wait-agent-update.json"
+    if run_installer "https://tampered.example" "tampered-token" > "${CASE_ROOT}/installer.log" 2>&1; then
+        fail "installer accepted tampered wait-agent-update.json"
+    fi
+    cmp "${CASE_ROOT}/expected-old-agent" "${INSTALL_DIR}/agent"
+    assert_file_contains "${CASE_ROOT}/installer.log" "签名校验失败: wait-agent-update.json"
+
+    # 2. Signed manifest whose SHA-256 does not match the downloaded binary must fail.
+    new_case tampered-manifest-hash
+    seed_existing_install
+    cp "${INSTALL_DIR}/agent" "${CASE_ROOT}/expected-old-agent"
+    local bin_len
+    bin_len="$(wc -c < "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64" | tr -d '[:space:]')"
+    write_update_manifest \
+        "${RELEASE_ASSET_DIR}/wait-agent-update.json" \
+        "v0.1.80" "1000080" "wait-agent-linux-amd64" "$bin_len" \
+        "0000000000000000000000000000000000000000000000000000000000000000"
+    if run_installer "https://tampered-hash.example" "tampered-token" > "${CASE_ROOT}/installer.log" 2>&1; then
+        fail "installer accepted binary whose hash disagreed with signed update manifest"
+    fi
+    cmp "${CASE_ROOT}/expected-old-agent" "${INSTALL_DIR}/agent"
+
+    # 3. Signed manifest binding wrong filename for target must fail.
+    new_case tampered-manifest-filename
+    seed_existing_install
+    local bin_sha
+    bin_sha="$(sha256_of "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64")"
+    bin_len="$(wc -c < "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64" | tr -d '[:space:]')"
+    write_update_manifest \
+        "${RELEASE_ASSET_DIR}/wait-agent-update.json" \
+        "v0.1.80" "1000080" "wait-agent-linux-arm64" "$bin_len" "$bin_sha"
+    if run_installer "https://tampered-fn.example" "tampered-token" > "${CASE_ROOT}/installer.log" 2>&1; then
+        fail "installer accepted signed manifest with mismatched target filename"
+    fi
+}
+
+test_rejects_downgraded_update_manifest() {
+    new_case downgrade-manifest
+    seed_existing_install
+    cp "${INSTALL_DIR}/agent" "${CASE_ROOT}/expected-old-agent"
+    # Existing state records v0.1.80 (sequence 1000080).
+    printf '{"highest_sequence":1000080,"manifest_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"v0.1.80"}\n' \
+        > "${INSTALL_DIR}/agent.update_state.json"
+
+    # Serve a validly signed older release v0.1.79 (sequence 1000079).
+    local bin_sha bin_len
+    bin_sha="$(sha256_of "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64")"
+    bin_len="$(wc -c < "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64" | tr -d '[:space:]')"
+    write_update_manifest \
+        "${RELEASE_ASSET_DIR}/wait-agent-update.json" \
+        "v0.1.79" "1000079" "wait-agent-linux-amd64" "$bin_len" "$bin_sha"
+    if run_installer "https://downgrade.example" "downgrade-token" > "${CASE_ROOT}/installer.log" 2>&1; then
+        fail "installer accepted downgraded update manifest"
+    fi
+    assert_file_contains "${CASE_ROOT}/installer.log" "拒绝降级安装"
+    cmp "${CASE_ROOT}/expected-old-agent" "${INSTALL_DIR}/agent"
+    [[ -f "${STATE_DIR}/active" ]] || fail "downgrade rejection left previously active service stopped"
+
+    # Serve same sequence (1000080) with conflicting manifest digest.
+    write_update_manifest \
+        "${RELEASE_ASSET_DIR}/wait-agent-update.json" \
+        "v0.1.80" "1000080" "wait-agent-linux-amd64" "$bin_len" "$bin_sha"
+    if run_installer "https://conflict.example" "conflict-token" > "${CASE_ROOT}/installer.log" 2>&1; then
+        fail "installer accepted conflicting manifest at equal sequence"
+    fi
+    assert_file_contains "${CASE_ROOT}/installer.log" "拒绝冲突清单"
+    cmp "${CASE_ROOT}/expected-old-agent" "${INSTALL_DIR}/agent"
+}
+
+test_rejects_symlinks_in_install_dir_on_commit() {
+    local target_name
+    for target_name in agent wait-agent.env agent.update_state.json; do
+        new_case "symlink-commit-${target_name}"
+        seed_existing_install
+        local sentinel="${CASE_ROOT}/root-sentinel"
+        printf 'DO_NOT_OVERWRITE\n' > "$sentinel"
+        rm -f "${INSTALL_DIR}/${target_name}"
+        ln -s "$sentinel" "${INSTALL_DIR}/${target_name}"
+
+        if run_installer "https://symlink.example" "symlink-token" > "${CASE_ROOT}/installer.log" 2>&1; then
+            fail "installer accepted symlink at ${INSTALL_DIR}/${target_name}"
+        fi
+        assert_file_contains "${CASE_ROOT}/installer.log" "符号链接"
+        [[ "$(cat "$sentinel")" == "DO_NOT_OVERWRITE" ]] \
+            || fail "installer modified symlink target sentinel via ${target_name}"
+        [[ -L "${INSTALL_DIR}/${target_name}" ]] \
+            || fail "installer removed/replaced planted symlink ${target_name} instead of failing closed"
+    done
 }
 
 test_multi_instance_uninstall_preserves_shared_dirs() {
@@ -622,6 +832,7 @@ run_uninstaller_with_dir() {
         WAIT_AGENT_INSTALLER_LEGACY_ETC_DIR="${CASE_ROOT}/legacy-etc" \
         WAIT_AGENT_RELEASE_REPO_URL="https://release.test/releases" \
         MOCK_SYSTEMCTL_STATE_DIR="$STATE_DIR" \
+        MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
         MOCK_PROC_ROOT="$PROC_ROOT" \
         "$INSTALLER" \
         --uninstall \
@@ -629,7 +840,87 @@ run_uninstaller_with_dir() {
         --install-service-name "${2:-wait-agent}"
 }
 
+test_first_install_without_jq_uses_awk_fallback() {
+    new_case first-install-no-jq
+    # Build a restricted PATH without jq to prove the portable awk fallback works on minimal hosts.
+    local no_jq_bin="${CASE_ROOT}/no-jq-bin"
+    mkdir -p "$no_jq_bin"
+    local cmd resolved
+    for cmd in bash env awk tr cp mv rm mkdir rmdir chmod install mktemp sleep find grep head tail cut wc cat stat sha256sum shasum basename ln; do
+        if resolved="$(command -v "$cmd" 2>/dev/null)"; then
+            ln -s "$resolved" "${no_jq_bin}/${cmd}"
+        fi
+    done
+    # Copy mock commands into MOCK_BIN and run with ONLY MOCK_BIN:no_jq_bin (no jq!).
+    env \
+        PATH="${MOCK_BIN}:${no_jq_bin}" \
+        WAIT_AGENT_INSTALLER_TEST_MODE=1 \
+        WAIT_AGENT_INSTALLER_RUNTIME_USER="root" \
+        WAIT_AGENT_INSTALLER_RUNTIME_GROUP="root" \
+        WAIT_AGENT_INSTALLER_SYSTEMD_DIR="$SYSTEMD_DIR" \
+        WAIT_AGENT_INSTALLER_PROC_ROOT="$PROC_ROOT" \
+        WAIT_AGENT_INSTALLER_AGENT_DATA_DIR="${CASE_ROOT}/legacy-state" \
+        WAIT_AGENT_INSTALLER_LEGACY_ETC_DIR="${CASE_ROOT}/legacy-etc" \
+        WAIT_AGENT_INSTALLER_HEALTH_ATTEMPTS=2 \
+        WAIT_AGENT_INSTALLER_HEALTH_POLL_INTERVAL=0 \
+        WAIT_AGENT_RELEASE_REPO_URL="https://release.test/releases" \
+        MOCK_RELEASE_ASSET_DIR="$RELEASE_ASSET_DIR" \
+        MOCK_DOWNLOAD_LOG="$DOWNLOAD_LOG" \
+        MOCK_DOWNLOAD_PATH_LOG="$DOWNLOAD_PATH_LOG" \
+        MOCK_SIGNATURE_LOG="$SIGNATURE_LOG" \
+        MOCK_OPENSSL_PATH_LOG="$OPENSSL_PATH_LOG" \
+        MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+        MOCK_CHOWN_LOG="$CHOWN_LOG" \
+        MOCK_SYSTEMCTL_STATE_DIR="$STATE_DIR" \
+        MOCK_PROC_ROOT="$PROC_ROOT" \
+        MOCK_AGENT_PATH="${INSTALL_DIR}/agent" \
+        MOCK_ENV_FILE="${INSTALL_DIR}/wait-agent.env" \
+        "$INSTALLER" \
+        --endpoint "https://no-jq.example" \
+        --token "no-jq-token" \
+        --install-dir "$INSTALL_DIR" > "${CASE_ROOT}/installer.log" 2>&1
+    cmp "$NEW_BINARY" "${INSTALL_DIR}/agent"
+    assert_file_contains "${INSTALL_DIR}/agent.update_state.json" '"highest_sequence":1000080'
+
+    # Also verify anti-downgrade works via awk fallback without jq!
+    local bin_sha bin_len
+    bin_sha="$(sha256_of "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64")"
+    bin_len="$(wc -c < "${RELEASE_ASSET_DIR}/wait-agent-linux-amd64" | tr -d '[:space:]')"
+    write_update_manifest \
+        "${RELEASE_ASSET_DIR}/wait-agent-update.json" \
+        "v0.1.79" "1000079" "wait-agent-linux-amd64" "$bin_len" "$bin_sha"
+    if env \
+        PATH="${MOCK_BIN}:${no_jq_bin}" \
+        WAIT_AGENT_INSTALLER_TEST_MODE=1 \
+        WAIT_AGENT_INSTALLER_RUNTIME_USER="root" \
+        WAIT_AGENT_INSTALLER_RUNTIME_GROUP="root" \
+        WAIT_AGENT_INSTALLER_SYSTEMD_DIR="$SYSTEMD_DIR" \
+        WAIT_AGENT_INSTALLER_PROC_ROOT="$PROC_ROOT" \
+        WAIT_AGENT_INSTALLER_AGENT_DATA_DIR="${CASE_ROOT}/legacy-state" \
+        WAIT_AGENT_INSTALLER_LEGACY_ETC_DIR="${CASE_ROOT}/legacy-etc" \
+        WAIT_AGENT_INSTALLER_HEALTH_ATTEMPTS=2 \
+        WAIT_AGENT_INSTALLER_HEALTH_POLL_INTERVAL=0 \
+        WAIT_AGENT_RELEASE_REPO_URL="https://release.test/releases" \
+        MOCK_RELEASE_ASSET_DIR="$RELEASE_ASSET_DIR" \
+        MOCK_DOWNLOAD_LOG="$DOWNLOAD_LOG" \
+        MOCK_SIGNATURE_LOG="$SIGNATURE_LOG" \
+        MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+        MOCK_CHOWN_LOG="$CHOWN_LOG" \
+        MOCK_SYSTEMCTL_STATE_DIR="$STATE_DIR" \
+        MOCK_PROC_ROOT="$PROC_ROOT" \
+        MOCK_AGENT_PATH="${INSTALL_DIR}/agent" \
+        MOCK_ENV_FILE="${INSTALL_DIR}/wait-agent.env" \
+        "$INSTALLER" \
+        --endpoint "https://no-jq.example" \
+        --token "no-jq-token" \
+        --install-dir "$INSTALL_DIR" > "${CASE_ROOT}/downgrade.log" 2>&1; then
+        fail "awk fallback accepted downgraded manifest"
+    fi
+    assert_file_contains "${CASE_ROOT}/downgrade.log" "拒绝降级安装"
+}
+
 test_first_install
+test_first_install_without_jq_uses_awk_fallback
 test_upgrade
 test_credential_rotation_restarts
 test_health_failure_rolls_back
@@ -638,6 +929,9 @@ test_rejects_unsafe_install_dir_and_home_paths
 test_unit_hardening
 test_uninstall
 test_nonroot_chown_and_rollback_metadata
+test_rejects_tampered_update_manifest
+test_rejects_downgraded_update_manifest
+test_rejects_symlinks_in_install_dir_on_commit
 test_multi_instance_uninstall_preserves_shared_dirs
 test_uninstall_rejects_protected_dir
 test_uninstall_normalizes_owned_path

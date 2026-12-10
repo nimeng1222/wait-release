@@ -20,8 +20,12 @@ Wait Monitor 是一个轻量级自托管服务器监控系统。本仓库是公�
 支持系统：Linux `amd64` / `arm64`，推荐使用带 systemd 的发行版。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-wait.sh -o install-wait.sh
-sudo bash install-wait.sh
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
+sudo bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 脚本会打开交互菜单，可选择：
@@ -37,11 +41,10 @@ sudo bash install-wait.sh
 | 项目 | 默认值 |
 | --- | --- |
 | 访问端口 | `25774` |
-| 安装目录 | `/opt/wait-monitor` |
-| 数据目录 | `/opt/wait-monitor/data` |
-| 二进制路径 | `/opt/wait-monitor/wait-monitor` |
+| 数据目录 | `/opt/wait-monitor`（数据库位于 `/opt/wait-monitor/data`） |
+| 二进制路径 | `/usr/local/bin/wait-monitor`（`root:root 0755`） |
 | systemd 服务 | `wait-monitor.service` |
-| 运行用户 | 优先使用 `wait-monitor` 专用用户，必要时回退到 `root` |
+| 运行用户 | 专用 `wait-monitor` 用户（创建失败时默认中止，需显式设置 `WAIT_ALLOW_ROOT=1` 才允许回退 `root`） |
 
 安装完成后访问：
 
@@ -62,16 +65,25 @@ http://<server-ip>:25774
 默认安装最新 release。如果需要固定版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-wait.sh -o install-wait.sh
-sudo WAIT_MAIN_RELEASE_VERSION=v0.1.33 bash install-wait.sh
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
+sudo WAIT_MAIN_RELEASE_VERSION=v0.1.80 bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 也可以切换下载源：
 
 ```bash
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
 sudo WAIT_MAIN_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/releases" \
-  WAIT_MAIN_RELEASE_VERSION="v0.1.33" \
-  bash install-wait.sh
+  WAIT_MAIN_RELEASE_VERSION="v0.1.80" \
+  bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 ## 安装 Agent
@@ -85,8 +97,12 @@ Agent 通常不需要手动拼命令。推荐流程：
 Agent 安装脚本需要主控地址和节点 token：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-agent.sh -o install-agent.sh
-sudo bash install-agent.sh --endpoint "https://example.com" --token "YOUR_NODE_TOKEN"
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-agent.sh \
+  -o "${tmpdir}/install-agent.sh"
+sudo bash "${tmpdir}/install-agent.sh" --endpoint "https://example.com" --token "YOUR_NODE_TOKEN"
+rm -rf "${tmpdir}"
 ```
 
 Agent 默认信息：
@@ -95,6 +111,7 @@ Agent 默认信息：
 | --- | --- |
 | 安装目录 | `/opt/wait` |
 | 二进制路径 | `/opt/wait/agent` |
+| 持久状态目录 | `/var/lib/wait-agent`（`AGENT_STATE_DIR`，保存 `auto-discovery.json`） |
 | systemd 服务 | `wait-agent.service` |
 | 运行用户 | 优先使用 `wait-agent` 专用用户 |
 
@@ -108,8 +125,8 @@ sudo bash install-agent.sh \
   --install-service-name "wait-agent"
 ```
 
-Agent 的 systemd 服务与主控 unit 对齐并更严：`ProtectSystem=strict` 下唯一可写路径是安装
-目录（自更新产物写在这里），并额外启用 `RestrictAddressFamilies`（含 `AF_NETLINK`，网卡
+Agent 的 systemd 服务与主控 unit 对齐并更严：`ProtectSystem=strict` 下可写路径仅放开安装
+目录（自更新产物）与状态目录 `/var/lib/wait-agent`（`AGENT_STATE_DIR`），并额外启用 `RestrictAddressFamilies`（含 `AF_NETLINK`，网卡
 接口枚举与 TCP/UDP 连接计数采集需要）、`RestrictNamespaces`、
 `SystemCallArchitectures=native`、`MemoryDenyWriteExecute`。
 
@@ -118,8 +135,12 @@ Agent 的 systemd 服务与主控 unit 对齐并更严：`ProtectSystem=strict` 
 远程卸载通道已移除。卸载必须在节点本地以 root 执行，一条命令完成，可重复执行（幂等）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-agent.sh -o install-agent.sh
-sudo bash install-agent.sh --uninstall
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-agent.sh \
+  -o "${tmpdir}/install-agent.sh"
+sudo bash "${tmpdir}/install-agent.sh" --uninstall
+rm -rf "${tmpdir}"
 ```
 
 自定义过安装参数时，须带上与安装时一致的 `--install-dir` / `--install-service-name`。
@@ -141,7 +162,7 @@ sudo bash install-agent.sh --uninstall
 | 变量 | 说明 |
 | --- | --- |
 | `WAIT_MAIN_RELEASE_REPO_URL` | 主控二进制下载源，默认使用本仓库 release |
-| `WAIT_MAIN_RELEASE_VERSION` | 指定主控版本，例如 `v0.1.33`；为空时使用 latest |
+| `WAIT_MAIN_RELEASE_VERSION` | 指定主控版本，例如 `v0.1.80`；为空时使用 latest |
 
 Agent 安装脚本：
 
@@ -229,7 +250,7 @@ draft、逐资产下载复核，再公开整个闭包。任一步失败会删除
    | Secret | 说明 |
    | --- | --- |
    | `WAIT_RELEASE_SIGNING_KEY_PEM` | 仅正式发布需要（建议受 `release-signing` environment 保护）。ECDSA release 签名私钥 PEM 内容，必须匹配安装脚本内置公钥 |
-   | `RELEASE_READ_TOKEN` | 可选（推荐，最小权限）。仅用于 `build` job 读取源码仓库、tags 与 check-runs 的只读 PAT；未配置时回退到 `RELEASE_GITHUB_TOKEN` |
+   | `RELEASE_READ_TOKEN` | 必填（最小权限）。仅用于 `build` job 读取源码仓库、tags 与 check-runs 的只读 PAT，无写权限回退 |
    | `RELEASE_GITHUB_TOKEN` | 用于 `publish` job（受 `release-publish` environment 保护）创建四个 GitHub Release（分布在三个仓库）的 token |
 
    `RELEASE_GITHUB_TOKEN` 至少需要能读取 `wait-monitor`、`wait-agent`、前端仓库，并能对 `wait-monitor`、`wait-agent`、`wait-release` 创建 Release / 上传资产。Fine-grained PAT 推荐授予这些仓库的 `Contents: Read and write` 权限；classic PAT 可使用 `repo` scope。
@@ -269,8 +290,12 @@ Wait Monitor is a lightweight self-hosted server monitoring system. This reposit
 Quick install:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-wait.sh -o install-wait.sh
-sudo bash install-wait.sh
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
+sudo bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 The server listens on port `25774` by default. After installation, open:
@@ -288,11 +313,11 @@ The Agent should normally be installed from the admin panel, which generates the
 放在同一工作区后，在工作区根目录运行：
 
 ```bash
-cp wait-release/quality-check.sh ./quality-check.sh
 ./quality-check.sh
+# 或直接执行：./wait-release/quality-check.sh
 ```
 
 使用前端 `.nvmrc` 指定的 Node 22 工具链；Go 版本由各项目的 `toolchain` 固定。
 脚本会提示需要安装的 govulncheck 与 actionlint 版本。门禁逐个检查 Shell 脚本，
-并检查 Go 测试/race/vet/已知漏洞、前端干净安装/依赖审计/构建/lint/测试及安装 smoke。
-根目录副本必须与本仓库中的版本保持一致；子进程保留调用者选择的 PATH。
+并检查 Go race 测试/vet/已知漏洞、前端干净安装/依赖审计/构建/lint/测试及安装 smoke。
+根目录的 `quality-check.sh`、`release-unified.sh`、`release-version-plan.sh` 为薄包装脚本，直接委托给 `wait-release/` 下的规范实现。

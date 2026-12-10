@@ -1,0 +1,14 @@
+schema	os	arch	filename	ci	publish	installer	self_update
+wait-agent-targets/v1	linux	amd64	wait-agent-linux-amd64	true	true	systemd	true
+wait-agent-targets/v1	linux	arm64	wait-agent-linux-arm64	true	true	systemd	true
+wait-agent-targets/v1	linux	386	wait-agent-linux-386	true	false	none	false
+wait-agent-targets/v1	linux	arm	wait-agent-linux-arm	true	false	none	false
+wait-agent-targets/v1	windows	amd64	wait-agent-windows-amd64.exe	true	true	windows-nssm	true
+wait-agent-targets/v1	windows	arm64	wait-agent-windows-arm64.exe	true	true	windows-nssm	true
+wait-agent-targets/v1	windows	386	wait-agent-windows-386.exe	true	false	none	false
+wait-agent-targets/v1	darwin	amd64	wait-agent-darwin-amd64	true	false	none	false
+wait-agent-targets/v1	darwin	arm64	wait-agent-darwin-arm64	true	false	none	false
+wait-agent-targets/v1	freebsd	amd64	wait-agent-freebsd-amd64	true	false	none	false
+wait-agent-targets/v1	freebsd	arm64	wait-agent-freebsd-arm64	true	false	none	false
+wait-agent-targets/v1	freebsd	386	wait-agent-freebsd-386	true	false	none	false
+wait-agent-targets/v1	freebsd	arm	wait-agent-freebsd-arm	true	false	none	false

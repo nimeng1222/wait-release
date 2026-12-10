@@ -132,6 +132,19 @@ for file_path in "${required_files[@]}"; do
   fi
 done
 
+# [S-H4] Ensure installers and target manifest in OUT_DIR match the committed
+# wait-release copies byte-for-byte before trusting or publishing the closure.
+for canonical_asset in install-wait.sh install-agent.sh wait-agent-targets.tsv; do
+  if [ ! -f "${SCRIPT_DIR}/${canonical_asset}" ]; then
+    echo "ERROR: committed canonical asset missing from wait-release: ${SCRIPT_DIR}/${canonical_asset}" >&2
+    exit 1
+  fi
+  if ! cmp -s "${SCRIPT_DIR}/${canonical_asset}" "${OUT_DIR}/${canonical_asset}"; then
+    echo "ERROR: ${OUT_DIR}/${canonical_asset} differs from committed ${SCRIPT_DIR}/${canonical_asset}" >&2
+    exit 1
+  fi
+done
+
 actual_pubkey_hash="$(openssl pkey -pubin -in "${OUT_DIR}/RELEASE_PUBKEY.pem" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
 if [ "${actual_pubkey_hash}" != "${TRUSTED_RELEASE_PUBKEY_DER_SHA256}" ] && [ "${VERIFY_ONLY:-0}" != "1" ]; then
   echo "ERROR: release public key does not match the pinned trust root" >&2
