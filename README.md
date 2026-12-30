@@ -35,6 +35,7 @@ rm -rf "${tmpdir}"
 - 卸载 `wait-monitor`
 - 查看状态、日志、重启或停止服务
 - 卸载 Agent
+- 反向代理管理（可选：Caddy / Nginx，见下文「反向代理（可选）」）
 
 默认安装信息：
 
@@ -85,6 +86,111 @@ sudo WAIT_MAIN_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/rele
   bash "${tmpdir}/install-wait.sh"
 rm -rf "${tmpdir}"
 ```
+
+## 反向代理（可选）
+
+面板与 Agent 之间使用 WebSocket 长连接，公开部署建议套一层 HTTPS 反向代理。
+反向代理完全是可选的：默认安装流程不会安装任何反代软件，也不会写入任何反代配置。
+
+### 交互菜单
+
+```text
+sudo bash install-wait.sh
+  → 9) 反向代理管理（可选：Caddy / Nginx）
+       1) 配置 / 修改反向代理（Caddy / Nginx）
+       2) 查看当前反向代理状态与配置路径
+       3) 清除反向代理（仅删除本脚本管理的配置）
+       4) 帮助
+```
+
+交互式配置会依次询问：
+
+1. 反向代理类型：**Caddy**（推荐，自动申请/续期 HTTPS 证书，原生支持 WebSocket）或
+   **Nginx**（适合已经在跑 Nginx 的服务器）。
+2. 域名（例如 `monitor.example.com`，严格校验格式，不接受协议、端口、路径或通配符）。
+3. 邮箱（可选，用于证书：Caddy 写入站点级 `tls` 指令，certbot 用作 ACME 邮箱）。
+4. 上游端口（默认读取 systemd 服务当前端口，读不到用 `25774`）。
+
+### 命令行（非交互）
+
+配置或修改（重复执行同一命令即可改域名/端口/邮箱，幂等，只覆盖本脚本自己的文件）：
+
+```bash
+sudo bash install-wait.sh --reverse-proxy caddy --domain monitor.example.com --email admin@example.com --yes
+sudo bash install-wait.sh --reverse-proxy nginx --domain monitor.example.com
+sudo bash install-wait.sh --reverse-proxy nginx --domain monitor.example.com --certbot --email admin@example.com
+```
+
+查看当前反代状态与配置路径：
+
+```bash
+sudo bash install-wait.sh --reverse-proxy-status
+```
+
+清除反代（只删除本脚本管理的配置文件并 reload 对应服务）：
+
+```bash
+sudo bash install-wait.sh --remove-reverse-proxy
+sudo bash install-wait.sh --remove-reverse-proxy --restore-public-port
+```
+
+卸载主程序（非交互必须带 `--yes`，默认联动清除本脚本管理的反代配置）：
+
+```bash
+sudo bash install-wait.sh --uninstall --yes
+sudo bash install-wait.sh --uninstall --yes --keep-reverse-proxy   # 保留反代配置
+```
+
+参数一览（`sudo bash install-wait.sh --help` 也会打印）：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--reverse-proxy <caddy\|nginx>` | 配置或修改反向代理；需同时提供 `--domain` |
+| `--domain <fqdn>` | 必填，形如 `monitor.example.com` |
+| `--email <addr>` | 可选，证书邮箱 |
+| `--port <1-65535>` | 上游端口，默认读取 systemd 服务当前端口，读不到用 `25774` |
+| `--yes`, `-y` | 确认提示一律回答是：安装 Caddy、向主 Caddyfile 追加 import、启动未运行的反代服务、切换反代类型时先清除旧配置 |
+| `--certbot` / `--no-certbot` | Nginx 未找到证书时是否调用 `certbot --nginx`（非交互模式下必须显式加 `--certbot`） |
+| `--bind-localhost` / `--no-bind-localhost` | 配置成功后是否把 wait-monitor 改为只监听 `127.0.0.1`（非交互默认不改） |
+| `--remove-reverse-proxy` | 清除本脚本管理的反向代理配置 |
+| `--restore-public-port` / `--keep-localhost` | 清除后是否把 wait-monitor 恢复为监听 `0.0.0.0`（非交互默认保持） |
+| `--reverse-proxy-status` | 查看当前反代状态与配置路径 |
+| `--uninstall` | 非交互卸载主程序，必须配合 `--yes` |
+| `--keep-reverse-proxy` | 卸载时保留反向代理配置 |
+
+### 两种反代各自做什么
+
+| | Caddy（推荐） | Nginx |
+| --- | --- | --- |
+| 本脚本管理的文件 | `/etc/caddy/conf.d/wait-monitor.caddy` | `/etc/nginx/conf.d/wait-monitor.conf`（Debian 布局：`sites-available/wait-monitor.conf` + `sites-enabled` 软链） |
+| 主配置 | 只在用户同意后向 `/etc/caddy/Caddyfile` 追加 `# wait-monitor: import added by install-wait.sh` + `import conf.d/*.caddy` 两行；清除时精确移除这一对 | 不动 `nginx.conf` |
+| WebSocket | `reverse_proxy` 原生支持 | `map $http_upgrade $wait_monitor_connection_upgrade` + `Upgrade` / `Connection` / `Host` / `X-Real-IP` / `X-Forwarded-For` / `X-Forwarded-Proto` 头 |
+| HTTPS | Caddy 自动申请/续期（需域名 DNS 指向本机且 80/443 可达） | 自动检测 `/etc/letsencrypt/live/<域名>/{fullchain,privkey}.pem` 并接入；没有证书时先写 HTTP 80 配置，可经确认（或 `--certbot`）调用 `certbot --nginx` 申请 |
+| 未安装时 | 经确认（或 `--yes`）后用官方源安装：apt（Cloudsmith 官方源）或 dnf（官方 COPR）；否则给出手动安装指引 | 未检测到 `nginx` 时直接报错并提示先安装 |
+
+两者的共同行为：
+
+- 写入前先备份，写入后先 `caddy validate` 或 `nginx -t`，通过才 reload；
+  校验或 reload（含启动）失败会自动恢复备份并报错退出，不会把坏配置留给正在跑的其他网站。
+- 域名已被其他站点占用（Nginx `server_name`、Caddy 站点地址）时明确报错，不抢别人的域名；
+  80/443 被非本类型反代进程占用时同样明确报错。
+- 目标路径上已存在不含本脚本标记的同名文件时拒绝覆盖。
+
+### 监听地址与安全注意事项
+
+- 套上反代后建议让 wait-monitor **只监听 `127.0.0.1:<port>`**，避免公网绕过反代直接访问
+  `http://<IP>:25774`。脚本默认不修改监听地址，只有用户同意（交互确认或 `--bind-localhost`）才会改，
+  且只改 systemd unit 里 `ExecStart` 的 `-l` 主机部分，端口、其他参数以及低端口的
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` 逻辑都保持不变。
+- **注意**：改成只听 `127.0.0.1` 后，任何直连 `http://<IP>:25774` 的 Agent 都会失联，
+  需要改为通过反代域名连接；清除反代时可同意（或 `--restore-public-port`）恢复监听 `0.0.0.0`。
+- 清除反代只会删除带 `# Managed by install-wait.sh (wait-monitor reverse proxy). DO NOT EDIT.`
+  标记的文件，其他站点配置不动；若 Caddy 是本脚本安装的且没有其他 Caddy 站点配置，
+  交互式清除时会询问是否停用并卸载 Caddy（默认保留；非交互模式不会卸载 Caddy）。
+- 本脚本不会静默安装系统服务：安装 Caddy、修改主 Caddyfile、启动未运行的反代服务
+  在非交互模式下都必须带 `--yes`；调用 certbot 必须带 `--certbot`（或交互确认）。
+- 域名、邮箱、端口全部按白名单严格校验，外部命令参数一律加引号，不使用 `eval`。
+- 状态记录在 `/etc/wait-monitor/reverse-proxy.state`（`root` 所有），清除反代或卸载主程序时一并移除。
 
 ## 安装 Agent
 
@@ -282,6 +388,9 @@ workflow 会固定使用 Node 22、Go 1.26.11 和已验证签名的 Zig 0.14.1�
 - 不建议跳过 SHA-256 校验。
 - 如需使用低于 `1024` 的端口，脚本会通过 systemd 的 `AmbientCapabilities=CAP_NET_BIND_SERVICE` 授权专用服务用户绑定端口。
 - 升级主控时脚本会先备份当前二进制；新版本下载、校验、兼容性检查或启动失败时会尝试回滚。
+- 反向代理功能只在显式使用「反向代理管理」菜单或 `--reverse-proxy` / `--remove-reverse-proxy`
+  参数时才生效；写入配置前先备份，`caddy validate` / `nginx -t` 或 reload 失败会自动回滚。
+- 套反代后建议配合 `--bind-localhost` 让 wait-monitor 只监听 `127.0.0.1`，避免公网绕过反代。
 
 ## English
 
@@ -305,6 +414,13 @@ http://<server-ip>:25774
 ```
 
 The Agent should normally be installed from the admin panel, which generates the correct endpoint and token command for each node.
+
+Reverse proxy (optional): run `sudo bash install-wait.sh`, choose menu item `9` (反向代理管理), or use
+`sudo bash install-wait.sh --reverse-proxy caddy|nginx --domain monitor.example.com [--email you@example.com] [--yes]`.
+Remove it with `--remove-reverse-proxy`; uninstalling wait-monitor with `--uninstall --yes` also removes the
+reverse-proxy config unless `--keep-reverse-proxy` is given. The script only manages its own marked files,
+validates with `caddy validate` / `nginx -t` before reloading, and rolls back on failure. See the Chinese section
+「反向代理（可选）」 for details.
 
 ## 本地统一质量门禁
 

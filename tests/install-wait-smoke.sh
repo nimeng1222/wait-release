@@ -47,6 +47,14 @@ extract_uninstall_agent_body() {
 }
 
 assert_canonical_copy_in_sync() {
+    # WAIT_SKIP_INSTALLER_SYNC=1 仅在「只改 wait-release、暂不同步 wait-main 副本」时使用；
+    # 默认仍然强制一致，CI / 合并前不得设置该变量。
+    if [ "${WAIT_SKIP_INSTALLER_SYNC:-0}" = "1" ]; then
+        if [ -f "$SYNC_COPY" ] && ! diff -q "$CANONICAL" "$SYNC_COPY" >/dev/null; then
+            printf '[WARN] WAIT_SKIP_INSTALLER_SYNC=1: skipping sync check, %s has not been synced yet\n' "$SYNC_COPY" >&2
+        fi
+        return 0
+    fi
     if ! diff -q "$CANONICAL" "$SYNC_COPY" >/dev/null; then
         fail "install-wait.sh copies diverged: ${SYNC_COPY}"
     fi
@@ -136,11 +144,15 @@ EOF
     chmod 644 "${ASSET_DIR}/install-agent.sh"
     openssl dgst -sha256 -sign "$PRIV_KEY" -out "${ASSET_DIR}/install-agent.sh.sig" "${ASSET_DIR}/install-agent.sh"
 
-    # Signed wait-monitor binary + signed SHA256SUMS.txt fixture ([S-H3])
-    printf '#!/bin/sh\necho wait-monitor-test\nexit 0\n' > "${ASSET_DIR}/wait-linux-amd64"
-    chmod 755 "${ASSET_DIR}/wait-linux-amd64"
-    openssl dgst -sha256 -sign "$PRIV_KEY" -out "${ASSET_DIR}/wait-linux-amd64.sig" "${ASSET_DIR}/wait-linux-amd64"
-    printf '%s  wait-main/wait-linux-amd64\n' "$(sha256_of "${ASSET_DIR}/wait-linux-amd64")" > "${ASSET_DIR}/SHA256SUMS.txt"
+    # Signed wait-monitor binaries (amd64 + arm64) + signed SHA256SUMS.txt fixture ([S-H3])
+    : > "${ASSET_DIR}/SHA256SUMS.txt"
+    local arch
+    for arch in amd64 arm64; do
+        printf '#!/bin/sh\necho wait-monitor-test\nexit 0\n' > "${ASSET_DIR}/wait-linux-${arch}"
+        chmod 755 "${ASSET_DIR}/wait-linux-${arch}"
+        openssl dgst -sha256 -sign "$PRIV_KEY" -out "${ASSET_DIR}/wait-linux-${arch}.sig" "${ASSET_DIR}/wait-linux-${arch}"
+        printf '%s  wait-main/wait-linux-%s\n' "$(sha256_of "${ASSET_DIR}/wait-linux-${arch}")" "$arch" >> "${ASSET_DIR}/SHA256SUMS.txt"
+    done
     openssl dgst -sha256 -sign "$PRIV_KEY" -out "${ASSET_DIR}/SHA256SUMS.txt.sig" "${ASSET_DIR}/SHA256SUMS.txt"
 
     cat > "${MOCK_BIN}/curl" <<'EOF'
@@ -456,6 +468,1132 @@ test_verify_binary_compatible_captures_exit_without_timeout() {
     fi
 }
 
+
+# ── Reverse proxy (optional feature) smoke tests ───────────
+# 手法：source 安装脚本后把 BINARY_DIR / DATA_DIR / SYSTEMD_UNIT_DIR / NGINX_CONF_DIR /
+# CADDY_CONF_DIR / RP_STATE_DIR 等全部指向 $TEST_ROOT 下的临时根目录，并用假二进制
+# mock systemctl / nginx / caddy / ss / certbot / apt-get / dnf / gpg / curl / sleep。
+# 绝不触碰本机真实的 /etc、systemd、nginx、caddy。
+
+RP_MARKER_TEXT="# Managed by install-wait.sh (wait-monitor reverse proxy). DO NOT EDIT."
+RP_CADDY_COMMENT_TEXT="# wait-monitor: import added by install-wait.sh"
+RP_CADDY_IMPORT_TEXT="import conf.d/*.caddy"
+RP_BASE_TOOLS="bash env mktemp dirname sed awk grep find install cat cp rm mkdir chmod ln readlink tr head wc id uname hostname shasum sha256sum openssl sh sort tail"
+
+assert_path_absent() {
+    local path="$1"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        fail "path must not exist: ${path}"
+    fi
+}
+
+assert_files_equal() {
+    local left="$1" right="$2"
+    if ! cmp -s "$left" "$right"; then
+        fail "files differ: ${left} vs ${right}"
+    fi
+}
+
+rp_reset_log() {
+    : > "$MOCK_LOG"
+}
+
+rp_list_dir() {
+    find "$1" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' '
+}
+
+assert_log_contains() {
+    if ! grep -Fq -- "$1" "$MOCK_LOG"; then
+        printf '%s\n' "--- mock log ---" >&2
+        cat "$MOCK_LOG" >&2
+        fail "mock log does not contain: $1"
+    fi
+}
+
+assert_log_not_contains() {
+    if grep -Fq -- "$1" "$MOCK_LOG"; then
+        printf '%s\n' "--- mock log ---" >&2
+        cat "$MOCK_LOG" >&2
+        fail "mock log unexpectedly contains: $1"
+    fi
+}
+
+setup_reverse_proxy_fixture() {
+    RP_MOCK_BIN="${FIXTURE_DIR}/rp-mock-bin"
+    mkdir -p "$RP_MOCK_BIN"
+    MOCK_LOG="${TEST_ROOT}/rp-mock.log"
+    : > "$MOCK_LOG"
+
+    cat > "${RP_MOCK_BIN}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$MOCK_LOG"
+cmd="${1:-}"
+shift || true
+unit=""
+for arg in "$@"; do
+    case "$arg" in
+        -*) ;;
+        *) unit="$arg"; break ;;
+    esac
+done
+case "$cmd" in
+    is-active)
+        case "$unit" in
+            nginx.service) [ "${MOCK_NGINX_ACTIVE:-1}" = "1" ] ;;
+            caddy.service) [ "${MOCK_CADDY_ACTIVE:-1}" = "1" ] ;;
+            wait-monitor.service) [ "${MOCK_WAIT_ACTIVE:-1}" = "1" ] ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    cat) exit 0 ;;
+    reload)
+        case "$unit" in
+            nginx.service) exit "${MOCK_NGINX_RELOAD_EXIT:-0}" ;;
+            caddy.service) exit "${MOCK_CADDY_RELOAD_EXIT:-0}" ;;
+        esac
+        exit 1
+        ;;
+    start)
+        case "$unit" in
+            caddy.service) exit "${MOCK_CADDY_START_EXIT:-0}" ;;
+            nginx.service) exit "${MOCK_NGINX_START_EXIT:-0}" ;;
+        esac
+        exit 0
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "${RP_MOCK_BIN}/systemctl"
+
+    cat > "${RP_MOCK_BIN}/nginx" <<'EOF'
+#!/usr/bin/env bash
+printf 'nginx %s\n' "$*" >> "$MOCK_LOG"
+if [ "${1:-}" = "-t" ] && [ "${MOCK_NGINX_T_EXIT:-0}" != "0" ]; then
+    echo "nginx: [emerg] simulated configuration error" >&2
+    exit "${MOCK_NGINX_T_EXIT}"
+fi
+exit 0
+EOF
+    chmod +x "${RP_MOCK_BIN}/nginx"
+
+    cat > "${RP_MOCK_BIN}/caddy" <<'EOF'
+#!/usr/bin/env bash
+printf 'caddy %s\n' "$*" >> "$MOCK_LOG"
+case "${1:-}" in
+    validate)
+        if [ "${MOCK_CADDY_VALIDATE_EXIT:-0}" != "0" ]; then
+            echo "Error: adapting config: simulated invalid config" >&2
+            exit "${MOCK_CADDY_VALIDATE_EXIT}"
+        fi
+        ;;
+    reload) exit "${MOCK_CADDY_RELOAD_EXIT:-0}" ;;
+esac
+exit 0
+EOF
+    chmod +x "${RP_MOCK_BIN}/caddy"
+
+    cat > "${RP_MOCK_BIN}/ss" <<'EOF'
+#!/usr/bin/env bash
+printf 'ss %s\n' "$*" >> "$MOCK_LOG"
+if [ -n "${MOCK_SS_OUTPUT:-}" ]; then
+    printf '%s\n' "$MOCK_SS_OUTPUT"
+fi
+exit 0
+EOF
+    chmod +x "${RP_MOCK_BIN}/ss"
+
+    cat > "${RP_MOCK_BIN}/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "${RP_MOCK_BIN}/sleep"
+
+    cat > "${RP_MOCK_BIN}/certbot" <<'EOF'
+#!/usr/bin/env bash
+printf 'certbot %s\n' "$*" >> "$MOCK_LOG"
+if [ "${MOCK_CERTBOT_EXIT:-0}" != "0" ]; then
+    echo "simulated certbot failure" >&2
+    exit "${MOCK_CERTBOT_EXIT}"
+fi
+if [ -n "${MOCK_CERTBOT_CERT_DIR:-}" ]; then
+    domain=""
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "-d" ]; then
+            domain="$arg"
+        fi
+        prev="$arg"
+    done
+    if [ -n "$domain" ]; then
+        mkdir -p "${MOCK_CERTBOT_CERT_DIR}/${domain}"
+        printf 'CERT\n' > "${MOCK_CERTBOT_CERT_DIR}/${domain}/fullchain.pem"
+        printf 'KEY\n' > "${MOCK_CERTBOT_CERT_DIR}/${domain}/privkey.pem"
+    fi
+fi
+exit 0
+EOF
+    chmod +x "${RP_MOCK_BIN}/certbot"
+
+    cat > "${RP_MOCK_BIN}/apt-get" <<'EOF'
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "$*" >> "$MOCK_LOG"
+if [ "${1:-}" = "install" ] && [[ " $* " == *" caddy "* ]]; then
+    cp "$MOCK_CADDY_TEMPLATE" "${RP_TEST_BIN}/caddy"
+    chmod +x "${RP_TEST_BIN}/caddy"
+fi
+exit "${MOCK_APT_EXIT:-0}"
+EOF
+    chmod +x "${RP_MOCK_BIN}/apt-get"
+
+    cat > "${RP_MOCK_BIN}/gpg" <<'EOF'
+#!/usr/bin/env bash
+printf 'gpg %s\n' "$*" >> "$MOCK_LOG"
+cat > /dev/null
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -n "$out" ]; then
+    printf 'DEARMORED-KEY\n' > "$out"
+fi
+exit 0
+EOF
+    chmod +x "${RP_MOCK_BIN}/gpg"
+
+
+    cat > "${RP_MOCK_BIN}/dnf" <<'EOF'
+#!/usr/bin/env bash
+printf 'dnf %s\n' "$*" >> "$MOCK_LOG"
+if [ "${1:-}" = "install" ] && [[ " $* " == *" caddy "* ]]; then
+    cp "$MOCK_CADDY_TEMPLATE" "${RP_TEST_BIN}/caddy"
+    chmod +x "${RP_TEST_BIN}/caddy"
+fi
+exit "${MOCK_DNF_EXIT:-0}"
+EOF
+    chmod +x "${RP_MOCK_BIN}/dnf"
+
+    MOCK_CADDY_TEMPLATE="${RP_MOCK_BIN}/caddy"
+}
+
+# rp_make_toolbox <dir> <mock 名称...>：最小 PATH，含基础工具符号链接 + 指定 mock。
+rp_make_toolbox() {
+    local dir="$1"
+    shift
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    local cmd resolved
+    for cmd in $RP_BASE_TOOLS; do
+        resolved="$(command -v "$cmd" 2>/dev/null || true)"
+        if [ -n "$resolved" ]; then
+            ln -sf "$resolved" "${dir}/${cmd}"
+        fi
+    done
+    for cmd in "$@"; do
+        cp "${RP_MOCK_BIN}/${cmd}" "${dir}/${cmd}"
+        chmod +x "${dir}/${cmd}"
+    done
+}
+
+# 在子 shell 里 source 安装脚本，把所有系统路径指到临时根目录，再执行指定命令。
+# shellcheck disable=SC2016
+RP_PRELUDE='
+set -euo pipefail
+source "$TEST_CANONICAL"
+RELEASE_PUBKEY_PEM="$TEST_PUBKEY_PEM"
+check_root() { :; }
+ensure_service_account() { return 1; }
+FAKE_ROOT="$TEST_FAKE_ROOT"
+BINARY_DIR="${FAKE_ROOT}/usr/local/bin"
+BINARY_PATH="${BINARY_DIR}/wait-monitor"
+DATA_DIR="${FAKE_ROOT}/opt/wait-monitor"
+LEGACY_BINARY_PATH="${DATA_DIR}/wait-monitor"
+SERVICE_DATA_DIR="${DATA_DIR}/data"
+SYSTEMD_UNIT_DIR="${FAKE_ROOT}/etc/systemd/system"
+RP_STATE_DIR="${FAKE_ROOT}/etc/wait-monitor"
+RP_STATE_FILE="${RP_STATE_DIR}/reverse-proxy.state"
+NGINX_CONF_DIR="${FAKE_ROOT}/etc/nginx"
+CADDY_CONF_DIR="${FAKE_ROOT}/etc/caddy"
+LETSENCRYPT_LIVE_DIR="${FAKE_ROOT}/etc/letsencrypt/live"
+CADDY_APT_KEYRING="${FAKE_ROOT}/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+CADDY_APT_LIST="${FAKE_ROOT}/etc/apt/sources.list.d/caddy-stable.list"
+'
+
+rp_run() {
+    local fake_root="$1" script="$2" path
+    if [ "${RP_TEST_PATH_ONLY:-0}" = "1" ]; then
+        path="${RP_TEST_BIN}"
+    else
+        path="${RP_TEST_BIN:-${RP_MOCK_BIN}}:${MOCK_BIN}:${PATH}"
+    fi
+    env \
+        PATH="$path" \
+        MOCK_LOG="$MOCK_LOG" \
+        MOCK_ASSET_DIR="$ASSET_DIR" \
+        TEST_CANONICAL="$CANONICAL" \
+        TEST_PUBKEY_PEM="$TEST_PUBKEY_PEM" \
+        TEST_FAKE_ROOT="$fake_root" \
+        RP_TEST_BIN="${RP_TEST_BIN:-${RP_MOCK_BIN}}" \
+        MOCK_CADDY_TEMPLATE="${MOCK_CADDY_TEMPLATE:-}" \
+        WAIT_ALLOW_ROOT=1 \
+        bash -c "${RP_PRELUDE}
+${script}"
+}
+
+rp_run_ok() {
+    local root="$1" script="$2"
+    RP_LAST_LOG="${TEST_ROOT}/rp-last-run.log"
+    if ! rp_run "$root" "$script" > "$RP_LAST_LOG" 2>&1; then
+        cat "$RP_LAST_LOG" >&2
+        fail "installer command failed: ${script}"
+    fi
+}
+
+rp_run_fail() {
+    local root="$1" script="$2"
+    RP_LAST_LOG="${TEST_ROOT}/rp-last-run.log"
+    if rp_run "$root" "$script" > "$RP_LAST_LOG" 2>&1; then
+        cat "$RP_LAST_LOG" >&2
+        fail "installer command unexpectedly succeeded: ${script}"
+    fi
+}
+
+rp_new_root() {
+    local name="$1"
+    local root="${TEST_ROOT}/rp-${name}"
+    rm -rf "$root"
+    mkdir -p "${root}/etc/systemd/system" "${root}/etc/nginx/conf.d" "${root}/etc/caddy/conf.d"
+    cat > "${root}/etc/systemd/system/wait-monitor.service" <<'EOF'
+[Unit]
+Description=Wait Monitor Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wait-monitor server -l 0.0.0.0:25774 --extra-flag keep-me
+WorkingDirectory=/opt/wait-monitor
+Restart=always
+User=wait-monitor
+Group=wait-monitor
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    printf '%s' "$root"
+}
+
+# a) 默认安装流程不变：不创建任何反向代理文件，也不调用 nginx / caddy / certbot。
+test_install_default_creates_no_reverse_proxy() {
+    local root
+    root="$(rp_new_root install-default)"
+    rp_reset_log
+    rp_run_ok "$root" 'install_default'
+    [ -f "${root}/usr/local/bin/wait-monitor" ] || fail "default install did not place the binary"
+    assert_file_contains "${root}/etc/systemd/system/wait-monitor.service" \
+        "ExecStart=${root}/usr/local/bin/wait-monitor server -l 0.0.0.0:25774"
+    assert_path_absent "${root}/etc/nginx/conf.d/wait-monitor.conf"
+    assert_path_absent "${root}/etc/nginx/sites-available/wait-monitor.conf"
+    assert_path_absent "${root}/etc/nginx/sites-enabled/wait-monitor.conf"
+    assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    assert_path_absent "${root}/etc/caddy/Caddyfile"
+    assert_path_absent "${root}/etc/wait-monitor"
+    assert_log_not_contains "nginx "
+    assert_log_not_contains "caddy "
+    assert_log_not_contains "certbot"
+    assert_log_not_contains "apt-get"
+    assert_log_not_contains "dnf "
+}
+
+# b) Caddy：配置、修改域名/端口幂等更新、主 Caddyfile 的 import 处理与授权门控。
+test_caddy_configure_is_idempotent() {
+    local root main frag frag_backup other
+    root="$(rp_new_root caddy)"
+    main="${root}/etc/caddy/Caddyfile"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    other="${root}/etc/caddy/conf.d/other.caddy"
+    printf 'example.org {\n\trespond "ok"\n}\n' > "$main"
+    cp "$main" "${root}/Caddyfile.orig"
+    printf 'other.example.net {\n\trespond "other"\n}\n' > "$other"
+    cp "$other" "${root}/other.orig"
+
+    # 1. 主 Caddyfile 未 import conf.d 且没有 --yes：拒绝修改主配置，不写任何文件
+    rp_reset_log
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com --email admin@example.com'
+    assert_files_equal "$main" "${root}/Caddyfile.orig"
+    assert_path_absent "$frag"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+    assert_log_not_contains "caddy validate"
+    assert_log_not_contains "systemctl reload"
+    assert_file_contains "$RP_LAST_LOG" "未加 --yes，不会修改主配置"
+
+    # 2. 带 --yes：写入片段 + 追加 import + validate + reload
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain Monitor.Example.com --email admin@example.com --yes'
+    assert_file_contains "$frag" "$RP_MARKER_TEXT"
+    assert_file_contains "$frag" "monitor.example.com {"
+    assert_file_contains "$frag" 'tls "admin@example.com"'
+    assert_file_contains "$frag" "reverse_proxy 127.0.0.1:25774"
+    assert_file_contains "$main" "example.org {"
+    assert_file_contains "$main" "$RP_CADDY_COMMENT_TEXT"
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+    assert_files_equal "$other" "${root}/other.orig"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_TYPE=caddy"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_DOMAIN=monitor.example.com"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_PORT=25774"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_CADDY_MAIN_CHANGED=import-added"
+    assert_log_contains "caddy validate --config ${main} --adapter caddyfile"
+    assert_log_contains "systemctl reload caddy.service"
+
+    # 3. 修改域名与端口：不再需要 --yes（主配置已 import），原地覆盖，import 不重复
+    cp "$frag" "${root}/frag.before"
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain panel.example.net --port 30000'
+    assert_file_contains "$frag" "panel.example.net {"
+    assert_file_not_contains "$frag" "monitor.example.com"
+    assert_file_contains "$frag" "reverse_proxy 127.0.0.1:30000"
+    assert_file_not_contains "$frag" "tls "
+    [ "$(grep -Fc -- "$RP_CADDY_IMPORT_TEXT" "$main")" -eq 1 ] \
+        || fail "import line duplicated in main Caddyfile after update"
+    [ "$(grep -Fc -- "$RP_CADDY_COMMENT_TEXT" "$main")" -eq 1 ] \
+        || fail "import comment duplicated in main Caddyfile after update"
+    assert_files_equal "$other" "${root}/other.orig"
+    [ "$(rp_list_dir "${root}/etc/caddy/conf.d")" = "other.caddy wait-monitor.caddy " ] \
+        || fail "unexpected files left in caddy conf.d: $(rp_list_dir "${root}/etc/caddy/conf.d")"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_DOMAIN=panel.example.net"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_PORT=30000"
+    assert_log_contains "systemctl reload caddy.service"
+    frag_backup="${root}/frag.before"
+    [ -f "$frag_backup" ] || fail "test setup lost frag backup"
+
+    # 4. 状态查询命令
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy-status'
+    assert_file_contains "$RP_LAST_LOG" "panel.example.net"
+    assert_file_contains "$RP_LAST_LOG" "$frag"
+}
+
+# d) Caddy：validate 失败、reload 失败都要回滚到原配置。
+test_caddy_validate_and_reload_failure_roll_back() {
+    local root main frag
+    root="$(rp_new_root caddy-rollback)"
+    main="${root}/etc/caddy/Caddyfile"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    printf 'example.org {\n\trespond "ok"\n}\n' > "$main"
+    cp "$main" "${root}/Caddyfile.orig"
+
+    # 1. 首次配置就 validate 失败：不留下片段，也不留下对主 Caddyfile 的修改
+    export MOCK_CADDY_VALIDATE_EXIT=1
+    rp_reset_log
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    unset MOCK_CADDY_VALIDATE_EXIT
+    assert_path_absent "$frag"
+    assert_files_equal "$main" "${root}/Caddyfile.orig"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+    assert_log_not_contains "systemctl reload"
+    assert_file_contains "$RP_LAST_LOG" "配置校验失败，已恢复原配置"
+    assert_file_contains "$RP_LAST_LOG" "simulated invalid config"
+
+    # 2. 已有一份正常配置，修改时 validate 失败：旧片段原样保留
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain first.example.com --yes'
+    cp "$frag" "${root}/frag.good"
+    export MOCK_CADDY_VALIDATE_EXIT=1
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain second.example.com --port 30000'
+    unset MOCK_CADDY_VALIDATE_EXIT
+    assert_files_equal "$frag" "${root}/frag.good"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_DOMAIN=first.example.com"
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+
+    # 3. reload 失败：同样回滚
+    export MOCK_CADDY_RELOAD_EXIT=1
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain third.example.com'
+    unset MOCK_CADDY_RELOAD_EXIT
+    assert_files_equal "$frag" "${root}/frag.good"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_DOMAIN=first.example.com"
+    assert_file_contains "$RP_LAST_LOG" "reload/启动失败，已恢复原配置"
+
+    # 4. 反代服务未运行：不带 --yes 不自动启动，配置仍写入
+    rp_reset_log
+    export MOCK_CADDY_ACTIVE=0
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain fourth.example.com'
+    assert_file_contains "$frag" "fourth.example.com {"
+    assert_log_not_contains "systemctl start caddy.service"
+    # 带 --yes 时启动；启动失败则回滚
+    rp_reset_log
+    export MOCK_CADDY_START_EXIT=1
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain fifth.example.com --yes'
+    unset MOCK_CADDY_START_EXIT MOCK_CADDY_ACTIVE
+    assert_file_contains "$frag" "fourth.example.com {"
+    assert_log_contains "systemctl start caddy.service"
+    assert_file_contains "$RP_LAST_LOG" "reload/启动失败，已恢复原配置"
+}
+
+# c) Nginx：WebSocket 头、独立配置文件、不碰别人的 conf.d 与 server_name。
+test_nginx_config_has_websocket_headers_and_keeps_other_sites() {
+    local root conf other expected
+    root="$(rp_new_root nginx)"
+    conf="${root}/etc/nginx/conf.d/wait-monitor.conf"
+    other="${root}/etc/nginx/conf.d/other.conf"
+    cat > "$other" <<'EOF'
+server {
+    listen 80;
+    server_name other.example.com;
+    root /var/www/other;
+}
+EOF
+    cp "$other" "${root}/other.orig"
+
+    # 1. 域名冲突：拒绝抢占别人的 server_name
+    rp_reset_log
+    rp_run_fail "$root" 'main --reverse-proxy nginx --domain other.example.com'
+    assert_path_absent "$conf"
+    assert_files_equal "$other" "${root}/other.orig"
+    assert_file_contains "$RP_LAST_LOG" "域名 other.example.com 已被"
+    assert_file_contains "$RP_LAST_LOG" "拒绝覆盖"
+
+    # 2. 正常配置：写入独立 conf.d 文件，带 WebSocket 与转发头
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain monitor.example.com'
+    # shellcheck disable=SC2016
+    for expected in \
+        "$RP_MARKER_TEXT" \
+        'server_name monitor.example.com;' \
+        'proxy_pass http://127.0.0.1:25774;' \
+        'proxy_http_version 1.1;' \
+        'proxy_set_header Upgrade $http_upgrade;' \
+        'proxy_set_header Connection $wait_monitor_connection_upgrade;' \
+        'proxy_set_header Host $host;' \
+        'proxy_set_header X-Real-IP $remote_addr;' \
+        'proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+        'proxy_set_header X-Forwarded-Proto $scheme;' \
+        'map $http_upgrade $wait_monitor_connection_upgrade {' \
+        'listen 80;'
+    do
+        assert_file_contains "$conf" "$expected"
+    done
+    assert_file_not_contains "$conf" "listen 443"
+    assert_files_equal "$other" "${root}/other.orig"
+    assert_log_contains "nginx -t"
+    assert_log_contains "systemctl reload nginx.service"
+    assert_log_not_contains "certbot"
+    assert_file_contains "$RP_LAST_LOG" "当前仅监听 HTTP 80"
+    assert_file_contains "$RP_LAST_LOG" "certbot --nginx -d monitor.example.com"
+
+    # 3. 修改端口幂等覆盖，同样不碰 other.conf
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain monitor.example.com --port 31000'
+    assert_file_contains "$conf" "proxy_pass http://127.0.0.1:31000;"
+    assert_file_not_contains "$conf" "25774"
+    assert_files_equal "$other" "${root}/other.orig"
+    [ "$(rp_list_dir "${root}/etc/nginx/conf.d")" = "other.conf wait-monitor.conf " ] \
+        || fail "unexpected files in nginx conf.d: $(rp_list_dir "${root}/etc/nginx/conf.d")"
+
+    # 4. 目标路径上已存在非本脚本的同名文件：拒绝覆盖，文件原样保留
+    local root2 conf2
+    root2="$(rp_new_root nginx-foreign)"
+    conf2="${root2}/etc/nginx/conf.d/wait-monitor.conf"
+    printf 'server {\n    listen 80;\n    server_name handmade.example.com;\n}\n' > "$conf2"
+    cp "$conf2" "${root2}/foreign.orig"
+    rp_run_fail "$root2" 'main --reverse-proxy nginx --domain monitor.example.com'
+    assert_files_equal "$conf2" "${root2}/foreign.orig"
+    assert_file_contains "$RP_LAST_LOG" "拒绝覆盖"
+}
+
+# c/Debian 布局 + 已有证书 + 清除只删自己的文件
+test_nginx_sites_layout_tls_and_clear() {
+    local root conf link foreign
+    root="$(rp_new_root nginx-sites)"
+    mkdir -p "${root}/etc/nginx/sites-available" "${root}/etc/nginx/sites-enabled"
+    foreign="${root}/etc/nginx/sites-enabled/foreign"
+    printf 'server {\n    listen 80;\n    server_name foreign.example.com;\n}\n' > "$foreign"
+    cp "$foreign" "${root}/foreign.orig"
+    mkdir -p "${root}/etc/letsencrypt/live/secure.example.com"
+    printf 'CERT\n' > "${root}/etc/letsencrypt/live/secure.example.com/fullchain.pem"
+    printf 'KEY\n' > "${root}/etc/letsencrypt/live/secure.example.com/privkey.pem"
+
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain secure.example.com'
+    conf="${root}/etc/nginx/sites-available/wait-monitor.conf"
+    link="${root}/etc/nginx/sites-enabled/wait-monitor.conf"
+    [ -f "$conf" ] || fail "sites-available config missing"
+    [ -L "$link" ] || fail "sites-enabled symlink missing"
+    [ "$(readlink "$link")" = "$conf" ] || fail "sites-enabled symlink points to wrong target"
+    assert_path_absent "${root}/etc/nginx/conf.d/wait-monitor.conf"
+    assert_file_contains "$conf" "listen 443 ssl;"
+    assert_file_contains "$conf" "ssl_certificate ${root}/etc/letsencrypt/live/secure.example.com/fullchain.pem;"
+    assert_file_contains "$conf" "ssl_certificate_key ${root}/etc/letsencrypt/live/secure.example.com/privkey.pem;"
+    assert_file_contains "$conf" "return 301 https://\$host\$request_uri;"
+    assert_file_contains "$conf" "proxy_set_header Upgrade \$http_upgrade;"
+    assert_file_contains "$conf" "proxy_set_header X-Forwarded-Proto \$scheme;"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_CONF_PATH=${conf}"
+    assert_files_equal "$foreign" "${root}/foreign.orig"
+
+    # 复用已有证书时不应调用 certbot
+    rp_reset_log
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_path_absent "$conf"
+    assert_path_absent "$link"
+    assert_files_equal "$foreign" "${root}/foreign.orig"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+    assert_log_contains "nginx -t"
+    assert_log_contains "systemctl reload nginx.service"
+    assert_log_not_contains "certbot"
+
+    # 清除后再次清除：幂等，什么都不删
+    rp_reset_log
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_file_contains "$RP_LAST_LOG" "未发现本脚本管理的反向代理配置"
+    assert_files_equal "$foreign" "${root}/foreign.orig"
+}
+
+# 证书接入：certbot 需显式同意；成功后会重新生成 TLS 配置；失败时保留 HTTP 配置并报错
+test_nginx_certbot_consent_and_tls_upgrade() {
+    local root conf
+    root="$(rp_new_root nginx-certbot)"
+    conf="${root}/etc/nginx/conf.d/wait-monitor.conf"
+
+    # 1. 未加 --certbot：不调用 certbot，配置为 HTTP 80
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain monitor.example.com'
+    assert_log_not_contains "certbot"
+    assert_file_not_contains "$conf" "listen 443"
+
+    # 2. 显式 --certbot：调用 certbot，签发后重新生成配置接入 TLS
+    rp_reset_log
+    export MOCK_CERTBOT_CERT_DIR="${root}/etc/letsencrypt/live"
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain monitor.example.com --certbot --email admin@example.com'
+    assert_log_contains "certbot --nginx -d monitor.example.com --non-interactive --agree-tos --redirect --email admin@example.com"
+    assert_file_contains "$conf" "listen 443 ssl;"
+    assert_file_contains "$conf" "ssl_certificate ${root}/etc/letsencrypt/live/monitor.example.com/fullchain.pem;"
+    assert_file_contains "$conf" "proxy_set_header Upgrade \$http_upgrade;"
+
+    # 3. certbot 失败：报错返回非零，但 HTTP 反代配置仍然保留可用
+    local root2 conf2
+    root2="$(rp_new_root nginx-certbot-fail)"
+    conf2="${root2}/etc/nginx/conf.d/wait-monitor.conf"
+    export MOCK_CERTBOT_EXIT=1
+    rp_reset_log
+    rp_run_fail "$root2" 'main --reverse-proxy nginx --domain monitor.example.com --certbot'
+    unset MOCK_CERTBOT_EXIT MOCK_CERTBOT_CERT_DIR
+    assert_log_contains "certbot --nginx"
+    [ -f "$conf2" ] || fail "HTTP config should remain after certbot failure"
+    assert_file_contains "$conf2" "listen 80;"
+    assert_file_not_contains "$conf2" "listen 443"
+    assert_file_contains "$RP_LAST_LOG" "HTTP(80) 反向代理配置仍然生效"
+}
+
+# d) Nginx：validate / reload 失败回滚（含新建时清理软链）
+test_nginx_validate_and_reload_failure_roll_back() {
+    local root conf
+    root="$(rp_new_root nginx-rollback)"
+    conf="${root}/etc/nginx/conf.d/wait-monitor.conf"
+
+    # 1. 首次即失败：不留配置
+    export MOCK_NGINX_T_EXIT=1
+    rp_reset_log
+    rp_run_fail "$root" 'main --reverse-proxy nginx --domain monitor.example.com'
+    unset MOCK_NGINX_T_EXIT
+    assert_path_absent "$conf"
+    assert_log_not_contains "systemctl reload"
+    assert_file_contains "$RP_LAST_LOG" "配置校验失败，已恢复原配置"
+
+    # 2. 已有一份正常配置，修改时失败：旧配置原样保留
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain first.example.com'
+    cp "$conf" "${root}/conf.good"
+    export MOCK_NGINX_T_EXIT=1
+    rp_run_fail "$root" 'main --reverse-proxy nginx --domain second.example.com --port 30000'
+    unset MOCK_NGINX_T_EXIT
+    assert_files_equal "$conf" "${root}/conf.good"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_DOMAIN=first.example.com"
+
+    # 3. reload 失败：回滚
+    export MOCK_NGINX_RELOAD_EXIT=1
+    rp_run_fail "$root" 'main --reverse-proxy nginx --domain third.example.com'
+    unset MOCK_NGINX_RELOAD_EXIT
+    assert_files_equal "$conf" "${root}/conf.good"
+    assert_file_contains "$RP_LAST_LOG" "reload/启动失败，已恢复原配置"
+
+    # 4. Debian 布局首次失败时要连软链一起清理
+    local root2
+    root2="$(rp_new_root nginx-rollback-sites)"
+    mkdir -p "${root2}/etc/nginx/sites-available" "${root2}/etc/nginx/sites-enabled"
+    export MOCK_NGINX_T_EXIT=1
+    rp_run_fail "$root2" 'main --reverse-proxy nginx --domain monitor.example.com'
+    unset MOCK_NGINX_T_EXIT
+    assert_path_absent "${root2}/etc/nginx/sites-available/wait-monitor.conf"
+    assert_path_absent "${root2}/etc/nginx/sites-enabled/wait-monitor.conf"
+}
+
+# e) 清除反代：只删本脚本文件，保留其他站点配置；主 Caddyfile 精确还原
+test_clear_removes_only_managed_config() {
+    local root main frag other conf
+    root="$(rp_new_root clear-caddy-other)"
+    main="${root}/etc/caddy/Caddyfile"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    other="${root}/etc/caddy/conf.d/other.caddy"
+    printf 'example.org {\n\trespond "ok"\n}\n' > "$main"
+    printf 'other.example.net {\n\trespond "other"\n}\n' > "$other"
+    cp "$other" "${root}/other.orig"
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+    rp_reset_log
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_path_absent "$frag"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+    assert_files_equal "$other" "${root}/other.orig"
+    # conf.d 里还有其他站点 → 保留 import 行，避免误伤其他站点
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+    assert_file_contains "$main" "example.org {"
+    assert_log_contains "systemctl reload caddy.service"
+
+    # 没有其他 conf.d 文件时：import 行连同注释精确移除，主文件逐字节还原
+    root="$(rp_new_root clear-caddy-only)"
+    main="${root}/etc/caddy/Caddyfile"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    printf 'example.org {\n\trespond "ok"\n}\n' > "$main"
+    cp "$main" "${root}/Caddyfile.orig"
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_path_absent "$frag"
+    assert_files_equal "$main" "${root}/Caddyfile.orig"
+
+    # 主 Caddyfile 由脚本创建：清除后删除空主配置
+    root="$(rp_new_root clear-caddy-created)"
+    main="${root}/etc/caddy/Caddyfile"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    rm -f "$main"
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_path_absent "$frag"
+    assert_path_absent "$main"
+
+    # 目标路径上是别人的文件（没有本脚本标记）且无状态：清除时不删除
+    root="$(rp_new_root clear-foreign)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    printf 'handmade.example.com {\n\trespond "mine"\n}\n' > "$frag"
+    cp "$frag" "${root}/foreign.orig"
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_file_contains "$RP_LAST_LOG" "未发现本脚本管理的反向代理配置"
+    assert_files_equal "$frag" "${root}/foreign.orig"
+
+    # Nginx：只删 wait-monitor.conf
+    root="$(rp_new_root clear-nginx)"
+    conf="${root}/etc/nginx/conf.d/wait-monitor.conf"
+    other="${root}/etc/nginx/conf.d/other.conf"
+    printf 'server {\n    listen 80;\n    server_name other.example.com;\n}\n' > "$other"
+    cp "$other" "${root}/other.orig"
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain monitor.example.com'
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_path_absent "$conf"
+    assert_files_equal "$other" "${root}/other.orig"
+
+    # 清除过程中 reload 失败 → 回滚，配置与状态都恢复
+    root="$(rp_new_root clear-rollback)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    cp "$frag" "${root}/frag.good"
+    export MOCK_CADDY_RELOAD_EXIT=1
+    rp_run_fail "$root" 'main --remove-reverse-proxy'
+    unset MOCK_CADDY_RELOAD_EXIT
+    assert_files_equal "$frag" "${root}/frag.good"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_DOMAIN=monitor.example.com"
+}
+
+# f) 卸载主程序时联动清理反代配置
+test_uninstall_cleans_reverse_proxy() {
+    local root frag
+    root="$(rp_new_root uninstall-rp)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    rp_run_ok "$root" 'install_default'
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    [ -f "$frag" ] || fail "reverse proxy not configured before uninstall"
+
+    # 非交互卸载必须带 --yes
+    rp_run_fail "$root" 'main --uninstall'
+    [ -f "${root}/usr/local/bin/wait-monitor" ] || fail "uninstall without --yes removed the binary"
+
+    # --uninstall --yes：删除服务/二进制，并联动清理反代
+    rp_reset_log
+    rp_run_ok "$root" 'main --uninstall --yes'
+    assert_path_absent "${root}/usr/local/bin/wait-monitor"
+    assert_path_absent "${root}/etc/systemd/system/wait-monitor.service"
+    assert_path_absent "$frag"
+    assert_path_absent "${root}/etc/caddy/Caddyfile"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+    assert_log_contains "systemctl reload caddy.service"
+
+    # --keep-reverse-proxy：保留反代配置
+    root="$(rp_new_root uninstall-rp-keep)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    rp_run_ok "$root" 'install_default'
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    rp_run_ok "$root" 'main --uninstall --yes --keep-reverse-proxy'
+    assert_path_absent "${root}/usr/local/bin/wait-monitor"
+    [ -f "$frag" ] || fail "--keep-reverse-proxy did not keep the reverse proxy config"
+
+    # 主程序已不在但残留反代配置：--uninstall --yes 仍能清理
+    root="$(rp_new_root uninstall-rp-orphan)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    rp_run_ok "$root" 'main --uninstall --yes'
+    assert_path_absent "$frag"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+}
+
+# 交互式卸载：确认提示仍默认 Y；同意后联动询问是否清除反代配置
+test_interactive_uninstall_prompts_for_reverse_proxy() {
+    local root frag
+    root="$(rp_new_root uninstall-interactive)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    rp_run_ok "$root" 'install_default'
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+
+    # 回答 n → 取消卸载，二进制与反代配置都保留
+    printf 'n\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/rp-uninstall-n.log" 2>&1 \
+        || fail "interactive uninstall cancel failed"
+    assert_file_contains "${TEST_ROOT}/rp-uninstall-n.log" "已取消"
+    [ -f "${root}/usr/local/bin/wait-monitor" ] || fail "cancelled uninstall removed the binary"
+    [ -f "$frag" ] || fail "cancelled uninstall removed the reverse proxy config"
+
+    # 回答 y(卸载) + n(保留反代) → 二进制删除，反代保留
+    printf 'y\nn\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/rp-uninstall-y-n.log" 2>&1 \
+        || { cat "${TEST_ROOT}/rp-uninstall-y-n.log" >&2; fail "interactive uninstall (keep rp) failed"; }
+    assert_path_absent "${root}/usr/local/bin/wait-monitor"
+    [ -f "$frag" ] || fail "declined reverse-proxy cleanup still removed the config"
+
+    # 回答 y(卸载) + y(清除反代) → 两者都删除
+    root="$(rp_new_root uninstall-interactive-both)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    rp_run_ok "$root" 'install_default'
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    printf 'y\ny\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/rp-uninstall-y-y.log" 2>&1 \
+        || { cat "${TEST_ROOT}/rp-uninstall-y-y.log" >&2; fail "interactive uninstall (clear rp) failed"; }
+    assert_path_absent "${root}/usr/local/bin/wait-monitor"
+    assert_path_absent "$frag"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+}
+
+# 监听地址：--bind-localhost 只改 ExecStart 的 -l 主机部分，保留其余参数与低端口能力配置
+test_bind_localhost_and_restore_public_port() {
+    local root unit
+    root="$(rp_new_root bind)"
+    unit="${root}/etc/systemd/system/wait-monitor.service"
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes --bind-localhost'
+    assert_file_contains "$unit" "ExecStart=/usr/local/bin/wait-monitor server -l 127.0.0.1:25774 --extra-flag keep-me"
+    assert_file_contains "$unit" "CapabilityBoundingSet="
+    assert_file_contains "$unit" "User=wait-monitor"
+    assert_log_contains "systemctl restart wait-monitor.service"
+    assert_file_contains "${root}/etc/caddy/conf.d/wait-monitor.caddy" "reverse_proxy 127.0.0.1:25774"
+
+    # 未指定 --bind-localhost 的默认行为：保持 0.0.0.0
+    root="$(rp_new_root bind-default)"
+    unit="${root}/etc/systemd/system/wait-monitor.service"
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_file_contains "$unit" "ExecStart=/usr/local/bin/wait-monitor server -l 0.0.0.0:25774 --extra-flag keep-me"
+    assert_log_not_contains "systemctl restart wait-monitor.service"
+
+    # 清除时未带 --restore-public-port：保持 127.0.0.1
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes --bind-localhost'
+    assert_file_contains "$unit" "-l 127.0.0.1:25774"
+    rp_run_ok "$root" 'main --remove-reverse-proxy'
+    assert_file_contains "$unit" "-l 127.0.0.1:25774"
+
+    # 清除时带 --restore-public-port：恢复 0.0.0.0
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes --bind-localhost'
+    rp_run_ok "$root" 'main --remove-reverse-proxy --restore-public-port'
+    assert_file_contains "$unit" "-l 0.0.0.0:25774 --extra-flag keep-me"
+
+    # 低端口：保留 AmbientCapabilities / CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+    root="$(rp_new_root bind-lowport)"
+    unit="${root}/etc/systemd/system/wait-monitor.service"
+    cat > "$unit" <<'EOF'
+[Unit]
+Description=Wait Monitor Service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wait-monitor server -l 0.0.0.0:443
+WorkingDirectory=/opt/wait-monitor
+User=wait-monitor
+Group=wait-monitor
+NoNewPrivileges=true
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --port 443 --yes --bind-localhost'
+    assert_file_contains "$unit" "ExecStart=/usr/local/bin/wait-monitor server -l 127.0.0.1:443"
+    assert_file_contains "$unit" "AmbientCapabilities=CAP_NET_BIND_SERVICE"
+    assert_file_contains "$unit" "CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
+    assert_file_contains "${root}/etc/caddy/conf.d/wait-monitor.caddy" "reverse_proxy 127.0.0.1:443"
+}
+
+# 用户输入严格校验：命令注入 / 非法域名、邮箱、端口、类型全部拒绝且不执行任何外部命令
+test_reverse_proxy_rejects_unsafe_input() {
+    local root bad
+    root="$(rp_new_root validate)"
+    cp "${root}/etc/caddy/Caddyfile" "${root}/none" 2>/dev/null || true
+
+    # shellcheck disable=SC2016
+    for bad in 'a.com;id' '$(id).com' '`id`.com' 'a b.com' '-n.com' '*.example.com' \
+               'example.com/path' 'https://example.com' 'example.com:443' 'a..com' \
+               '.example.com' 'example.com.' '1.2.3.4' 'localhost' 'a.com\nid' \
+               'a.com|id' 'a.com&id'; do
+        rp_reset_log
+        rp_run_fail "$root" "main --reverse-proxy caddy --domain '${bad}' --yes"
+        assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+        assert_path_absent "${root}/etc/caddy/Caddyfile"
+        if [ -s "$MOCK_LOG" ]; then
+            cat "$MOCK_LOG" >&2
+            fail "external commands were invoked for invalid domain: ${bad}"
+        fi
+    done
+
+    # shellcheck disable=SC2016
+    for bad in 'a@b.com;id' 'a"b@c.com' 'a b@c.com' 'a@$(id).com' 'a@b' 'a@b..com' '@b.com'; do
+        rp_reset_log
+        rp_run_fail "$root" "main --reverse-proxy caddy --domain ok.example.com --email '${bad}' --yes"
+        assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+        if [ -s "$MOCK_LOG" ]; then
+            fail "external commands were invoked for invalid email: ${bad}"
+        fi
+    done
+
+    for bad in '80;id' '0' '65536' 'abc' '-1' '99999' '25 774'; do
+        rp_reset_log
+        rp_run_fail "$root" "main --reverse-proxy caddy --domain ok.example.com --port '${bad}' --yes"
+        assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+        if [ -s "$MOCK_LOG" ]; then
+            fail "external commands were invoked for invalid port: ${bad}"
+        fi
+    done
+
+    for bad in apache haproxy ''; do
+        rp_reset_log
+        rp_run_fail "$root" "main --reverse-proxy '${bad}' --domain ok.example.com --yes"
+        assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+        if [ -s "$MOCK_LOG" ]; then
+            fail "external commands were invoked for invalid proxy type: ${bad}"
+        fi
+    done
+
+    # 缺少 --domain、缺少动作、未知参数
+    rp_run_fail "$root" 'main --reverse-proxy caddy --yes'
+    rp_run_fail "$root" 'main --domain ok.example.com'
+    rp_run_fail "$root" 'main --bogus-flag'
+    assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+}
+
+# Caddy 域名冲突与通配符提示
+test_caddy_domain_conflict_and_wildcard() {
+    local root main frag
+    root="$(rp_new_root caddy-conflict)"
+    main="${root}/etc/caddy/Caddyfile"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    printf 'monitor.example.com {\n\trespond "someone else"\n}\n' > "$main"
+    cp "$main" "${root}/Caddyfile.orig"
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_path_absent "$frag"
+    assert_files_equal "$main" "${root}/Caddyfile.orig"
+    assert_file_contains "$RP_LAST_LOG" "已被"
+    assert_file_contains "$RP_LAST_LOG" "占用，拒绝覆盖"
+
+    root="$(rp_new_root caddy-wildcard)"
+    main="${root}/etc/caddy/Caddyfile"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    printf '*.example.com {\n\trespond "wildcard"\n}\n' > "$main"
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain sub.example.com --yes'
+    assert_file_contains "$frag" "sub.example.com {"
+    assert_file_contains "$RP_LAST_LOG" "通配符站点重叠"
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+}
+
+# 80/443 被其他非反代服务占用：明确报错，不写配置
+test_reverse_proxy_port_conflict() {
+    local root
+    root="$(rp_new_root port-conflict)"
+    export MOCK_SS_OUTPUT='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("apache2",pid=123,fd=5))
+LISTEN 0 511 [::]:443 [::]:* users:(("nginx",pid=456,fd=6))'
+    rp_run_fail "$root" 'main --reverse-proxy nginx --domain monitor.example.com'
+    assert_path_absent "${root}/etc/nginx/conf.d/wait-monitor.conf"
+    assert_file_contains "$RP_LAST_LOG" "端口 80 已被其他服务占用（进程: apache2）"
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    unset MOCK_SS_OUTPUT
+
+    export MOCK_SS_OUTPUT='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1,fd=6))
+LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=2,fd=6))'
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain monitor.example.com'
+    [ -f "${root}/etc/nginx/conf.d/wait-monitor.conf" ] || fail "nginx config missing despite only nginx listening"
+    unset MOCK_SS_OUTPUT
+}
+
+# 两种反代互切：未授权时拒绝；带 --yes 时先清除旧的再写新的
+test_switching_reverse_proxy_type() {
+    local root
+    root="$(rp_new_root switch)"
+    rp_run_ok "$root" 'main --reverse-proxy nginx --domain monitor.example.com'
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com'
+    [ -f "${root}/etc/nginx/conf.d/wait-monitor.conf" ] || fail "nginx config removed without consent"
+    assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    assert_file_contains "$RP_LAST_LOG" "需要先清除它"
+
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_path_absent "${root}/etc/nginx/conf.d/wait-monitor.conf"
+    assert_file_contains "${root}/etc/caddy/conf.d/wait-monitor.caddy" "monitor.example.com {"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_TYPE=caddy"
+}
+
+# Caddy 未安装：无 --yes 拒绝安装（给指引）；带 --yes 用官方 apt/dnf 源安装
+test_caddy_install_requires_consent_and_uses_official_repo() {
+    local root bin
+    root="$(rp_new_root caddy-install-apt)"
+    mkdir -p "${root}/usr/share/keyrings" "${root}/etc/apt/sources.list.d"
+    bin="${TEST_ROOT}/rp-apt-bin"
+    rp_make_toolbox "$bin" systemctl nginx ss sleep apt-get gpg
+    # 只在这个最小 PATH 里放 cloudsmith 专用 curl mock，避免遮蔽其它测试的 release 下载 mock
+    cat > "${bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "$MOCK_LOG"
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        http://*|https://*) url="$1"; shift ;;
+        *) shift ;;
+    esac
+done
+case "$url" in
+    *caddy*gpg.key)
+        if [ -n "$out" ]; then printf 'KEY\n' > "$out"; else printf 'KEY\n'; fi
+        ;;
+    *caddy*debian.deb.txt)
+        line="deb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main"
+        if [ -n "$out" ]; then printf '%s\n' "$line" > "$out"; else printf '%s\n' "$line"; fi
+        ;;
+    *) exit 22 ;;
+esac
+EOF
+    chmod +x "${bin}/curl"
+    export RP_TEST_BIN="$bin" RP_TEST_PATH_ONLY=1
+
+    # 1. 未加 --yes：不装，给出手动安装指引
+    rp_reset_log
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com'
+    assert_log_not_contains "apt-get"
+    assert_file_contains "$RP_LAST_LOG" "未加 --yes，不会自动安装"
+    assert_file_contains "$RP_LAST_LOG" "caddyserver.com/docs/install"
+    assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+
+    # 2. 带 --yes：官方 Cloudsmith apt 源 + 校验后的配置
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_log_contains "apt-get install -y debian-keyring debian-archive-keyring apt-transport-https ca-certificates curl"
+    assert_log_contains "curl --proto =https --proto-redir =https --tlsv1.2 -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key"
+    assert_log_contains "gpg --dearmor --yes -o ${root}/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+    assert_log_contains "curl --proto =https --proto-redir =https --tlsv1.2 -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o ${root}/etc/apt/sources.list.d/caddy-stable.list"
+    assert_log_contains "apt-get update"
+    assert_log_contains "apt-get install -y caddy"
+    assert_file_contains "${root}/usr/share/keyrings/caddy-stable-archive-keyring.gpg" "DEARMORED-KEY"
+    assert_file_contains "${root}/etc/apt/sources.list.d/caddy-stable.list" "dl.cloudsmith.io/public/caddy/stable"
+    assert_file_contains "${root}/etc/caddy/conf.d/wait-monitor.caddy" "monitor.example.com {"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_CADDY_INSTALLED=1"
+
+    # 2b. 再次修改配置（此时 caddy 已存在）：保留 RP_CADDY_INSTALLED=1
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain second.example.com'
+    assert_file_contains "${root}/etc/caddy/conf.d/wait-monitor.caddy" "second.example.com {"
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_CADDY_INSTALLED=1"
+
+    # 2c. 交互式清除：Caddy 是本脚本装的且无其他站点 → 询问是否卸载；回车=N 默认保留
+    local root_keep
+    rm -f "${bin}/caddy"
+    root_keep="$(rp_new_root caddy-keep)"
+    mkdir -p "${root_keep}/usr/share/keyrings" "${root_keep}/etc/apt/sources.list.d"
+    rp_run_ok "$root_keep" 'main --reverse-proxy caddy --domain keep.example.com --yes'
+    assert_file_contains "${root_keep}/etc/wait-monitor/reverse-proxy.state" "RP_CADDY_INSTALLED=1"
+    rp_reset_log
+    printf '3\n\n' | rp_run "$root_keep" 'reverse_proxy_menu' > "${TEST_ROOT}/rp-keep-clear.log" 2>&1 \
+        || { cat "${TEST_ROOT}/rp-keep-clear.log" >&2; fail "interactive clear (keep caddy) failed"; }
+    assert_file_contains "${TEST_ROOT}/rp-keep-clear.log" "已保留 Caddy"
+    assert_log_not_contains "apt-get remove"
+    assert_path_absent "${root_keep}/etc/caddy/conf.d/wait-monitor.caddy"
+    assert_path_absent "${root_keep}/etc/wait-monitor/reverse-proxy.state"
+
+    # 2d. 回答 y：停用并卸载由脚本安装的 Caddy
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain uninstall.example.com --yes'
+    assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_CADDY_INSTALLED=1"
+    rp_reset_log
+    printf '3\ny\n' | rp_run "$root" 'reverse_proxy_menu' > "${TEST_ROOT}/rp-uninstall-caddy.log" 2>&1 \
+        || { cat "${TEST_ROOT}/rp-uninstall-caddy.log" >&2; fail "interactive clear + caddy uninstall failed"; }
+    assert_log_contains "systemctl disable --now caddy"
+    assert_log_contains "apt-get remove -y caddy"
+    assert_file_contains "${TEST_ROOT}/rp-uninstall-caddy.log" "Caddy 已卸载"
+    assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+
+    # 3. dnf 分支（官方 COPR）
+    local root_dnf bin_dnf
+    root_dnf="$(rp_new_root caddy-install-dnf)"
+    bin_dnf="${TEST_ROOT}/rp-dnf-bin"
+    rp_make_toolbox "$bin_dnf" systemctl nginx ss sleep dnf
+    export RP_TEST_BIN="$bin_dnf" RP_TEST_PATH_ONLY=1
+    rp_reset_log
+    rp_run_ok "$root_dnf" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_log_contains "dnf install -y dnf-command(copr)"
+    assert_log_contains "dnf copr enable -y @caddy/caddy"
+    assert_log_contains "dnf install -y caddy"
+    assert_file_contains "${root_dnf}/etc/caddy/conf.d/wait-monitor.caddy" "monitor.example.com {"
+    assert_file_contains "${root_dnf}/etc/wait-monitor/reverse-proxy.state" "RP_CADDY_INSTALLED=1"
+
+    unset RP_TEST_BIN RP_TEST_PATH_ONLY
+}
+
+# 交互菜单：9) 反向代理管理 → 配置 / 状态 / 清除 / 帮助
+test_reverse_proxy_menu_flow() {
+    local root frag main
+    root="$(rp_new_root menu)"
+    frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
+    main="${root}/etc/caddy/Caddyfile"
+
+    printf '2\n' | rp_run "$root" 'reverse_proxy_menu' > "${TEST_ROOT}/menu-status.log" 2>&1 \
+        || fail "menu status failed"
+    assert_file_contains "${TEST_ROOT}/menu-status.log" "未配置反向代理"
+
+    printf '4\n' | rp_run "$root" 'reverse_proxy_menu' > "${TEST_ROOT}/menu-help.log" 2>&1 \
+        || fail "menu help failed"
+    assert_file_contains "${TEST_ROOT}/menu-help.log" "反向代理帮助"
+
+    # 1(Caddy) → 域名 → 邮箱(空) → 端口(空) → 确认 y → 创建主配置(回车=Y) → 仅监听 127.0.0.1(n)
+    printf '1\n1\nmenu.example.com\n\n\ny\n\nn\n' | rp_run "$root" 'reverse_proxy_menu' > "${TEST_ROOT}/menu-config.log" 2>&1 \
+        || { cat "${TEST_ROOT}/menu-config.log" >&2; fail "menu configure failed"; }
+    assert_file_contains "$frag" "menu.example.com {"
+    assert_file_contains "$frag" "reverse_proxy 127.0.0.1:25774"
+    assert_file_contains "$main" "$RP_CADDY_IMPORT_TEXT"
+    assert_file_contains "${root}/etc/systemd/system/wait-monitor.service" "-l 0.0.0.0:25774"
+
+    # 3(清除) → 恢复监听回答 N（默认）
+    printf '3\n\n' | rp_run "$root" 'reverse_proxy_menu' > "${TEST_ROOT}/menu-clear.log" 2>&1 \
+        || { cat "${TEST_ROOT}/menu-clear.log" >&2; fail "menu clear failed"; }
+    assert_path_absent "$frag"
+    assert_path_absent "$main"
+    assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+
+    # 主菜单接线：9) 进入反向代理子菜单
+    assert_file_contains "$CANONICAL" '9) reverse_proxy_menu ;;'
+    assert_file_contains "$CANONICAL" '反向代理管理（可选：Caddy / Nginx）'
+    assert_file_contains "$CANONICAL" '10) exit 0 ;;'
+    # 不使用 eval 拼接用户输入
+    assert_file_not_contains "$CANONICAL" 'eval '
+}
+
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/wait-installer-smoke.XXXXXX")"
 cleanup() {
     rm -rf "$TEST_ROOT"
@@ -475,5 +1613,24 @@ test_startup_env_validation
 test_service_account_failure_requires_wait_allow_root
 test_systemd_directives_and_symlink_rejection
 test_verify_binary_compatible_captures_exit_without_timeout
+
+setup_reverse_proxy_fixture
+test_install_default_creates_no_reverse_proxy
+test_caddy_configure_is_idempotent
+test_caddy_validate_and_reload_failure_roll_back
+test_nginx_config_has_websocket_headers_and_keeps_other_sites
+test_nginx_sites_layout_tls_and_clear
+test_nginx_certbot_consent_and_tls_upgrade
+test_nginx_validate_and_reload_failure_roll_back
+test_clear_removes_only_managed_config
+test_uninstall_cleans_reverse_proxy
+test_interactive_uninstall_prompts_for_reverse_proxy
+test_bind_localhost_and_restore_public_port
+test_reverse_proxy_rejects_unsafe_input
+test_caddy_domain_conflict_and_wildcard
+test_reverse_proxy_port_conflict
+test_switching_reverse_proxy_type
+test_caddy_install_requires_consent_and_uses_official_repo
+test_reverse_proxy_menu_flow
 
 printf 'install-wait smoke tests passed\n'
