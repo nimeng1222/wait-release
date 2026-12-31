@@ -19,6 +19,8 @@ Wait Monitor 是一个轻量级自托管服务器监控系统。本仓库是公�
 
 支持系统：Linux `amd64` / `arm64`，推荐使用带 systemd 的发行版。
 
+> 需要 root 权限：已是 root 时直接运行 `bash ...` 即可，无需 `sudo`（部分系统未安装 sudo）；非 root 用户请使用 `sudo bash ...` 或先 `su -`。下文示例以非 root 用户配合 `sudo` 为例。
+
 ```bash
 tmpdir="$(umask 077 && mktemp -d)"
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \

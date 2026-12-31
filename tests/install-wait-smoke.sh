@@ -1413,6 +1413,9 @@ test_reset_admin_password_flow() {
     assert_file_not_contains "$MOCK_LOG" "newpass123"
     assert_file_contains "${TEST_ROOT}/reset-ok.log" "管理员 admin 的密码已重置"
     assert_file_contains "${TEST_ROOT}/reset-ok.log" "登录会话已失效"
+    # 隐藏输入必须有明确中文提示，避免看起来卡住
+    assert_file_contains "${TEST_ROOT}/reset-ok.log" "请输入新密码（至少 8 位，输入时不回显）"
+    assert_file_contains "${TEST_ROOT}/reset-ok.log" "请再次输入新密码以确认"
 
     # 2. 指定用户名
     rp_reset_log
@@ -1473,6 +1476,7 @@ test_reset_admin_password_flow() {
     [ "$reset_status" -ne 0 ] || fail "reset-password unexpectedly succeeded when chpasswd failed"
     assert_file_contains "${TEST_ROOT}/reset-fail.log" "重置管理员密码失败"
     assert_file_contains "${TEST_ROOT}/reset-fail.log" "用户 ghost 不存在"
+    assert_file_not_contains "${TEST_ROOT}/reset-fail.log" "sudo -u"
 
     # 10. 数据库文件不存在 / 未安装
     local root_nodb
@@ -1515,6 +1519,41 @@ EOF
     assert_file_contains "$MOCK_WAIT_RESET_STDIN_FILE" "asuserpass7"
 
     unset RP_TEST_BIN MOCK_WAIT_RESET_STDIN_FILE
+}
+
+# 无 sudo 依赖：脚本本身不得直接调用 sudo；最小 PATH（不含 sudo/su/runuser）下重置密码仍可成功。
+test_installer_does_not_depend_on_sudo() {
+    if grep -Eq '(^|[;&|(])[[:space:]]*sudo[[:space:]]' "$CANONICAL"; then
+        fail "install-wait.sh must not invoke sudo directly (root without sudo must work)"
+    fi
+
+    local root bin
+    root="$(rp_new_root reset-password-no-sudo)"
+    rp_prepare_reset_root "$root"
+    bin="${TEST_ROOT}/rp-nosudo-bin"
+    rp_make_toolbox "$bin" systemctl nginx ss sleep certbot
+    if [ -e "${bin}/sudo" ] || [ -e "${bin}/runuser" ] || [ -e "${bin}/su" ]; then
+        fail "no-sudo toolbox unexpectedly contains sudo/runuser/su"
+    fi
+    export RP_TEST_BIN="$bin" RP_TEST_PATH_ONLY=1
+    export MOCK_WAIT_RESET_STDIN_FILE="${root}/reset-nosudo-stdin.txt"
+    rp_reset_log
+    if ! printf 'nosudopass1\nnosudopass1\n' | rp_run "$root" 'main --reset-password' \
+        > "${TEST_ROOT}/reset-nosudo.log" 2>&1; then
+        cat "${TEST_ROOT}/reset-nosudo.log" >&2
+        unset RP_TEST_BIN RP_TEST_PATH_ONLY MOCK_WAIT_RESET_STDIN_FILE
+        fail "reset-password failed when sudo is unavailable"
+    fi
+    assert_file_contains "${TEST_ROOT}/reset-nosudo.log" "请输入新密码（至少 8 位，输入时不回显）"
+    assert_file_contains "${TEST_ROOT}/reset-nosudo.log" "管理员 admin 的密码已重置"
+    assert_file_contains "$MOCK_WAIT_RESET_STDIN_FILE" "nosudopass1"
+    unset RP_TEST_BIN RP_TEST_PATH_ONLY MOCK_WAIT_RESET_STDIN_FILE
+
+    # 已是 root（ROOT_CMD_PREFIX 为空）时，帮助与提示中的命令不带 sudo。
+    rp_run "$(rp_new_root hint-root)" 'ROOT_CMD_PREFIX=""; rp_show_help' \
+        > "${TEST_ROOT}/rp-help-root.log" 2>&1 || { cat "${TEST_ROOT}/rp-help-root.log" >&2; fail "rp_show_help failed"; }
+    assert_file_contains "${TEST_ROOT}/rp-help-root.log" "bash install-wait.sh --reverse-proxy caddy"
+    assert_file_not_contains "${TEST_ROOT}/rp-help-root.log" "sudo bash"
 }
 
 rp_seed_wait_data() {
@@ -2022,6 +2061,7 @@ test_uninstall_cleans_reverse_proxy
 test_interactive_uninstall_prompts_for_reverse_proxy
 test_install_existing_data_without_credentials_shows_reset_hint
 test_reset_admin_password_flow
+test_installer_does_not_depend_on_sudo
 test_uninstall_data_purge_and_keep
 test_bind_localhost_and_restore_public_port
 test_reverse_proxy_rejects_unsafe_input

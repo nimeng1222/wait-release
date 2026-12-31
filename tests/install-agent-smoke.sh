@@ -315,6 +315,38 @@ run_installer() {
         --install-dir "$INSTALL_DIR"
 }
 
+run_installer_from_stdin() {
+    local endpoint="$1"
+    env \
+        PATH="${MOCK_BIN}:/usr/bin:/bin:/usr/sbin:/sbin" \
+        WAIT_AGENT_INSTALLER_TEST_MODE=1 \
+        WAIT_AGENT_INSTALLER_RUNTIME_USER="${MOCK_RUNTIME_USER:-root}" \
+        WAIT_AGENT_INSTALLER_RUNTIME_GROUP="${MOCK_RUNTIME_GROUP:-root}" \
+        WAIT_AGENT_INSTALLER_SYSTEMD_DIR="$SYSTEMD_DIR" \
+        WAIT_AGENT_INSTALLER_PROC_ROOT="$PROC_ROOT" \
+        WAIT_AGENT_INSTALLER_AGENT_DATA_DIR="${CASE_ROOT}/legacy-state" \
+        WAIT_AGENT_INSTALLER_LEGACY_ETC_DIR="${CASE_ROOT}/legacy-etc" \
+        WAIT_AGENT_INSTALLER_HEALTH_ATTEMPTS=2 \
+        WAIT_AGENT_INSTALLER_HEALTH_POLL_INTERVAL=0 \
+        WAIT_AGENT_RELEASE_REPO_URL="https://release.test/releases" \
+        MOCK_RELEASE_ASSET_DIR="$RELEASE_ASSET_DIR" \
+        MOCK_DOWNLOAD_LOG="$DOWNLOAD_LOG" \
+        MOCK_DOWNLOAD_PATH_LOG="$DOWNLOAD_PATH_LOG" \
+        MOCK_SIGNATURE_LOG="$SIGNATURE_LOG" \
+        MOCK_OPENSSL_PATH_LOG="$OPENSSL_PATH_LOG" \
+        MOCK_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+        MOCK_CHOWN_LOG="$CHOWN_LOG" \
+        MOCK_SYSTEMCTL_STATE_DIR="$STATE_DIR" \
+        MOCK_PROC_ROOT="$PROC_ROOT" \
+        MOCK_AGENT_PATH="${INSTALL_DIR}/agent" \
+        MOCK_ENV_FILE="${INSTALL_DIR}/wait-agent.env" \
+        MOCK_HEALTH_FAIL_ON_RESTART="${MOCK_HEALTH_FAIL_ON_RESTART:-0}" \
+        "$INSTALLER" \
+        --endpoint "$endpoint" \
+        --token-stdin \
+        --install-dir "$INSTALL_DIR"
+}
+
 run_uninstaller() {
     env \
         PATH="${MOCK_BIN}:/usr/bin:/bin:/usr/sbin:/sbin" \
@@ -919,8 +951,33 @@ test_first_install_without_jq_uses_awk_fallback() {
     assert_file_contains "${CASE_ROOT}/downgrade.log" "拒绝降级安装"
 }
 
+test_token_stdin_and_no_direct_sudo() {
+    new_case token-stdin
+
+    if printf '' | run_installer_from_stdin "https://stdin.example" > "${CASE_ROOT}/empty-stdin.log" 2>&1; then
+        fail "empty --token-stdin unexpectedly succeeded"
+    fi
+    assert_file_contains "${CASE_ROOT}/empty-stdin.log" "未从 stdin 收到 Agent token"
+    [[ ! -e "${INSTALL_DIR}/agent" ]] || fail "empty --token-stdin created agent binary"
+
+    printf 'stdin-token-123\n' | run_installer_from_stdin "https://stdin.example" > "${CASE_ROOT}/stdin.log" 2>&1 \
+        || { cat "${CASE_ROOT}/stdin.log" >&2; fail "--token-stdin install failed"; }
+    cmp "$NEW_BINARY" "${INSTALL_DIR}/agent"
+    assert_file_contains "${INSTALL_DIR}/wait-agent.env" 'AGENT_ENDPOINT="https://stdin.example"'
+    assert_file_contains "${INSTALL_DIR}/wait-agent.env" 'AGENT_TOKEN="stdin-token-123"'
+
+    # 安装脚本不得直接调用 sudo（root 环境可能没有安装 sudo）。
+    local script
+    for script in "$INSTALLER" "${ROOT_DIR}/install-wait.sh"; do
+        if grep -Eq '(^|[;&|(])[[:space:]]*sudo[[:space:]]' "$script"; then
+            fail "$(basename "$script") must not invoke sudo directly"
+        fi
+    done
+}
+
 test_first_install
 test_first_install_without_jq_uses_awk_fallback
+test_token_stdin_and_no_direct_sudo
 test_upgrade
 test_credential_rotation_restarts
 test_health_failure_rolls_back

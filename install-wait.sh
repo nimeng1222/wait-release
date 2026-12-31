@@ -62,6 +62,13 @@ RP_REMOVED_NGINX=0
 RESET_PASSWORD_USER="admin"
 PURGE_DATA="ask"              # ask | yes | no（仅 --uninstall 使用）
 
+# 已是 root 时提示命令无需 sudo（部分最小化系统没有安装 sudo）；非 root 才提示 sudo。
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    ROOT_CMD_PREFIX=""
+else
+    ROOT_CMD_PREFIX="sudo "
+fi
+
 # ── Reverse proxy paths (optional feature) ─────────────────
 # 所有路径都是变量，测试在 source 之后覆盖它们即可在临时目录里跑完整流程。
 RP_MARKER="# Managed by install-wait.sh (wait-monitor reverse proxy). DO NOT EDIT."
@@ -666,8 +673,8 @@ render_ambient_caps_directives() {
 
 # ── Root & systemd checks ──────────────────────────────────
 check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        err "请使用 root 权限运行此脚本"
+    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+        err "请使用 root 权限运行此脚本（已是 root 时无需 sudo；非 root 请使用 sudo 或 su - 切换到 root）"
         echo
         exit 1
     fi
@@ -850,10 +857,10 @@ _do_install() {
             if [ ! -f "$credential_file" ] && data_dir_has_existing_data; then
                 warn "检测到已有旧数据（${SERVICE_DATA_DIR}），已沿用原账户；初始密码只在首次全新安装时生成"
                 info "  首次成功登录后凭据文件也会被删除；如需重新登录，请使用「重置管理员密码」功能"
-                info "  例如: ${CYAN}sudo bash install-wait.sh --reset-password${NC}"
+                info "  例如: ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --reset-password${NC}"
             else
                 warn "未能读取初始凭据文件，请检查 ${credential_file}"
-                info "  如需重新设置管理员密码，请使用「重置管理员密码」功能: ${CYAN}sudo bash install-wait.sh --reset-password${NC}"
+                info "  如需重新设置管理员密码，请使用「重置管理员密码」功能: ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --reset-password${NC}"
             fi
         fi
         show_access_info "$username" "$password" "$LISTEN_PORT" "$credential_file"
@@ -1002,7 +1009,7 @@ show_access_info() {
     info "    状态: ${CYAN}systemctl status $SERVICE_NAME${NC}"
     info "    日志: ${CYAN}journalctl -u $SERVICE_NAME -f${NC}"
     info "    重启: ${CYAN}systemctl restart $SERVICE_NAME${NC}"
-    info "    重置管理员密码: ${CYAN}sudo bash install-wait.sh --reset-password${NC}"
+    info "    重置管理员密码: ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --reset-password${NC}"
     echo
 }
 
@@ -1265,7 +1272,7 @@ rp_prompt_new_password() {
 reset_admin_password() {
     local username="${1:-admin}"
     local binary_path="" service_user="" password="" output="" status=0
-    local output_line
+    local output_line chpasswd_hint
     echo
     step "重置管理员密码"
     echo
@@ -1327,7 +1334,13 @@ EOF
             *"database file does not exist"*) info "  原因：数据库文件不存在（${SERVICE_DATA_DIR}/wait.db）" ;;
             *"permission denied"*|*"read-only"*|*"unable to open database"*) info "  原因：权限不足，请确认服务用户 ${service_user} 对 ${SERVICE_DATA_DIR} 有读写权限" ;;
         esac
-        info "  可手动排查: cd ${DATA_DIR} && sudo -u ${service_user} ${binary_path} chpasswd --user ${username} --password-stdin"
+        if command -v runuser >/dev/null 2>&1; then
+            chpasswd_hint="${ROOT_CMD_PREFIX}runuser -u ${service_user} -- ${binary_path} chpasswd --user ${username} --password-stdin"
+        else
+            # shellcheck disable=SC2016
+            chpasswd_hint="${ROOT_CMD_PREFIX}su -s /bin/sh ${service_user} -c 'cd \"\$1\" && exec \"\$2\" chpasswd --user \"\$3\" --password-stdin' _ ${DATA_DIR} ${binary_path} ${username}"
+        fi
+        info "  可手动排查: cd ${DATA_DIR} && ${chpasswd_hint}"
         return 1
     fi
 
@@ -1395,7 +1408,7 @@ uninstall_wait() {
                 ok "数据目录已删除: ${SERVICE_DATA_DIR}"
             else
                 info "  数据目录保留在 ${CYAN}${SERVICE_DATA_DIR}${NC}"
-                info "    如需彻底清除: ${CYAN}sudo bash install-wait.sh --uninstall --yes --purge-data${NC}"
+                info "    如需彻底清除: ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --uninstall --yes --purge-data${NC}"
             fi
         fi
         echo
@@ -1451,7 +1464,7 @@ uninstall_wait() {
         info "  已删除: systemd 服务、二进制文件"
         if [ "$data_dir_present" = "1" ]; then
             info "  已保留: 数据目录 ${CYAN}${SERVICE_DATA_DIR}${NC}（数据库、凭证；重新安装会沿用原账户，初始密码不会重新生成）"
-            info "    如需彻底清除: ${CYAN}sudo bash install-wait.sh --uninstall --yes --purge-data${NC}"
+            info "    如需彻底清除: ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --uninstall --yes --purge-data${NC}"
         else
             info "  未发现数据目录 ${SERVICE_DATA_DIR}"
         fi
@@ -1605,7 +1618,7 @@ show_manual_agent_uninstall_instructions() {
     info "        ${CYAN}${pubkey_url}${NC}"
     info "    ${CYAN}test \"\$(openssl pkey -pubin -in RELEASE_PUBKEY.pem -outform DER | sha256sum | awk '{print \$1}')\" = \"${RELEASE_PUBKEY_DER_SHA256}\"${NC}"
     info "    ${CYAN}openssl dgst -sha256 -verify RELEASE_PUBKEY.pem -signature install-agent.sh.sig install-agent.sh${NC}"
-    info "    ${CYAN}sudo bash install-agent.sh --uninstall${NC}"
+    info "    ${CYAN}${ROOT_CMD_PREFIX}bash install-agent.sh --uninstall${NC}"
     info "  安装时用过自定义参数的，卸载须保持一致：${CYAN}--install-dir <DIR> --install-service-name <NAME>${NC}"
     echo
 }
@@ -3154,6 +3167,10 @@ print_usage() {
                                                  非交互卸载主程序（默认联动清理反代，默认保留数据）
   install-wait.sh --help                         显示本帮助
 
+运行权限:
+  需要 root 权限；已是 root 时直接运行即可，无需 sudo（部分系统未安装 sudo）。
+  非 root 请使用 sudo 或 su - 切换到 root 后再执行。
+
 反向代理选项:
   --domain <fqdn>          必填，形如 monitor.example.com（不含协议、端口、路径）
   --email <addr>           可选，证书邮箱：Caddy 写入站点 tls 指令，certbot 用作 ACME 邮箱
@@ -3204,9 +3221,9 @@ rp_show_help() {
     info "    注意直连 IP:端口 的 Agent 需改为通过反代域名连接。"
     echo
     info "  非交互用法（完整参数见 ${CYAN}install-wait.sh --help${NC}）:"
-    info "    ${CYAN}sudo bash install-wait.sh --reverse-proxy caddy --domain monitor.example.com --email a@b.com --yes${NC}"
-    info "    ${CYAN}sudo bash install-wait.sh --reverse-proxy nginx --domain monitor.example.com --certbot${NC}"
-    info "    ${CYAN}sudo bash install-wait.sh --remove-reverse-proxy --restore-public-port${NC}"
+    info "    ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --reverse-proxy caddy --domain monitor.example.com --email a@b.com --yes${NC}"
+    info "    ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --reverse-proxy nginx --domain monitor.example.com --certbot${NC}"
+    info "    ${CYAN}${ROOT_CMD_PREFIX}bash install-wait.sh --remove-reverse-proxy --restore-public-port${NC}"
     echo
 }
 

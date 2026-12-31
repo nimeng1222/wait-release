@@ -53,6 +53,10 @@ usage() {
   自定义安装参数时须与安装时一致（--install-dir / --install-service-name）。
   卸载会移除 systemd unit、安装目录整体（二进制、env、自更新产物）、状态目录
   （/var/lib/wait-agent、/etc/wait-agent）、系统用户 wait-agent，并 rotate journald 日志。
+
+运行权限:
+  需要 root 权限；已是 root 时直接运行即可，无需 sudo（部分系统未安装 sudo）。
+  非 root 请使用 sudo 或 su - 切换到 root 后再执行。
 EOF
 }
 
@@ -374,8 +378,8 @@ validate_inputs() {
 }
 
 preflight() {
-    if [[ "$INSTALLER_TEST_MODE" != "1" && "$EUID" -ne 0 ]]; then
-        log_err "请使用 root 运行安装器"
+    if [[ "$INSTALLER_TEST_MODE" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+        log_err "请使用 root 运行安装器（已是 root 时无需 sudo；非 root 请使用 sudo 或 su - 切换到 root）"
         return 1
     fi
     if [[ "$(uname -s)" != "Linux" ]]; then
@@ -1362,7 +1366,7 @@ if [[ "$TOKEN_FROM_STDIN" == "1" && "$TOKEN_FROM_ARGUMENT" == "1" ]]; then
 fi
 if [[ "$TOKEN_FROM_STDIN" == "1" ]]; then
     if ! IFS= read -r TOKEN || [[ -z "$TOKEN" ]]; then
-        log_err "无法从 stdin 读取 Agent token"
+        log_err "未从 stdin 收到 Agent token（请确认已粘贴 Token 并按回车）"
         exit 1
     fi
 fi
