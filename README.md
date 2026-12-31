@@ -102,6 +102,25 @@ sudo WAIT_MAIN_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/rele
 rm -rf "${tmpdir}"
 ```
 
+## 升级 wait-monitor
+
+交互菜单选择「2) 升级 wait-monitor」时，脚本会先做版本检查再决定是否下载：
+
+- 读取当前已安装版本：优先执行 `wait-monitor version`（新版二进制内置、无需访问 Web）；
+  若旧版二进制不支持该子命令，则回退读取本机 `http://127.0.0.1:<端口>/api/version`。
+- 查询发布源最新正式 Release 的版本并做 semver 比较（兼容
+  `WAIT_MAIN_RELEASE_REPO_URL` 下载源覆盖；设置 `WAIT_MAIN_RELEASE_VERSION` 时按指定版本比较）。
+- 已是最新版本：提示 `当前已是最新版本 (vX.Y.Z)` 并直接结束，不下载任何文件。
+- 发现新版本：显示 `当前版本 vX.Y.Z → 新版本 vA.B.C` 后再继续下载、验签与安装。
+- 远程版本低于当前版本：明确提示并退出，禁止降级。
+- 网络/查询失败：给出明确错误提示并询问是否仍要下载升级；交互式默认不继续，
+  非交互且未显式 `--yes` 时取消，显式 `--yes` 时继续（下载后仍强制校验 ECDSA 签名与 SHA256）。
+
+升级成功后会清理本次升级的临时/暂存目录与备份文件，并清理本脚本以往遗留的
+`wait-monitor-*.` 临时目录及安装目录下的 `wait-monitor.backup` / `wait-monitor.prev` 等
+脚本自有残留，同时显示清理项数与释放空间；不会触碰 `/opt/wait-monitor/data` 用户数据。
+启动失败需要回滚时会先恢复备份，仅在回滚成功后清理备份；回滚本身失败时保留备份文件并提示路径。
+
 ## 反向代理（可选）
 
 面板与 Agent 之间使用 WebSocket 长连接，公开部署建议套一层 HTTPS 反向代理。
@@ -409,7 +428,10 @@ workflow 会固定使用 Node 22、Go 1.26.12 和已验证签名的 Zig 0.14.1�
 - 请优先使用 HTTPS 下载脚本和 release 资产。
 - 不建议跳过 SHA-256 校验。
 - 如需使用低于 `1024` 的端口，脚本会通过 systemd 的 `AmbientCapabilities=CAP_NET_BIND_SERVICE` 授权专用服务用户绑定端口。
-- 升级主控时脚本会先备份当前二进制；新版本下载、校验、兼容性检查或启动失败时会尝试回滚。
+- 升级主控前脚本会检查当前版本与最新正式 Release：已是最新不下载、禁止降级；
+  查询失败时会明确提示并按确认决定是否继续。升级会先备份当前二进制，新版本下载、校验、
+  兼容性检查或启动失败时会回滚；成功后清理本次及历史升级临时/残留文件（不触碰用户数据），
+  回滚失败时保留备份文件。
 - 反向代理功能只在显式使用「反向代理管理」菜单或 `--reverse-proxy` / `--remove-reverse-proxy`
   参数时才生效；写入配置前先备份，`caddy validate` / `nginx -t` 或 reload 失败会自动回滚。
 - 套反代后建议配合 `--bind-localhost` 让 wait-monitor 只监听 `127.0.0.1`，避免公网绕过反代。

@@ -841,6 +841,7 @@ rp_run() {
     fi
     env \
         PATH="$path" \
+        TMPDIR="${RP_TMPDIR:-${TMPDIR:-/tmp}}" \
         MOCK_LOG="$MOCK_LOG" \
         MOCK_ASSET_DIR="$ASSET_DIR" \
         TEST_CANONICAL="$CANONICAL" \
@@ -2059,6 +2060,227 @@ test_reverse_proxy_menu_flow() {
     assert_file_not_contains "$CANONICAL" 'eval '
 }
 
+# ── Upgrade pre-check / cleanup smoke tests ───────────────
+upgrade_new_root() {
+    local name="$1" installed_version="$2" root
+    root="$(rp_new_root "upgrade-${name}")"
+    mkdir -p "${root}/usr/local/bin" "${root}/opt/wait-monitor/data" "${root}/tmp"
+    cat > "${root}/etc/systemd/system/wait-monitor.service" <<'EOF'
+[Unit]
+Description=Wait Monitor Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wait-monitor server -l 0.0.0.0:25774 --extra-flag keep-me
+WorkingDirectory=/opt/wait-monitor
+Restart=always
+User=root
+Group=root
+EOF
+    cat > "${root}/usr/local/bin/wait-monitor" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+    --help)
+        printf 'Available Commands:\n  server   Start server\n  version  Print wait-monitor version\n'
+        exit 0
+        ;;
+    version)
+        printf '%s\n' "${installed_version}"
+        exit 0
+        ;;
+esac
+printf 'wait-monitor-test\n'
+exit 0
+EOF
+    chmod 755 "${root}/usr/local/bin/wait-monitor"
+    printf 'SENTINEL-DB\n' > "${root}/opt/wait-monitor/data/wait.db"
+    printf '%s' "$root"
+}
+
+# shellcheck disable=SC2016
+UPGRADE_PRELUDE='
+RELEASE_REPO_URL="https://github.com/example/wait-release/releases"
+RELEASE_VERSION=""
+stop_service_quickly() { return 0; }
+configure_binary_runtime_privileges() { :; }
+curl() {
+    if [[ "$*" == *"%{url_effective}"* ]]; then
+        if [ "${UPGRADE_LATEST_MODE:-ok}" = "ok" ]; then
+            printf "https://github.com/example/wait-release/releases/tag/%s\n" "${UPGRADE_LATEST_TAG:-v0.1.87}"
+            return 0
+        fi
+        return 22
+    fi
+    if [[ "$*" == *"http://127.0.0.1:"*"/api/version"* ]]; then
+        printf "{\"status\":\"success\",\"data\":{\"version\":\"%s\",\"hash\":\"test\"}}\n" "${UPGRADE_API_VERSION:-0.1.86}"
+        return 0
+    fi
+    printf "curl %s\n" "$*" >> "${MOCK_LOG}"
+    command curl "$@"
+}
+'
+
+upgrade_run() {
+    local root="$1" latest_mode="$2" latest_tag="$3" script="$4"
+    RP_TMPDIR="${root}/tmp" rp_run "$root" "UPGRADE_LATEST_MODE=\"${latest_mode}\" UPGRADE_LATEST_TAG=\"${latest_tag}\"
+${UPGRADE_PRELUDE}
+${script}"
+}
+
+test_upgrade_version_comparison_and_detection() {
+    local out
+    # shellcheck disable=SC2016
+    out="$(env TEST_CANONICAL="$CANONICAL" bash -c 'source "$TEST_CANONICAL"; printf "%s %s %s\n" "$(semver_compare v0.1.87 0.1.86)" "$(semver_compare 0.1.86 v0.1.86)" "$(semver_compare v0.1.85 v0.1.86)"')"
+    [ "$out" = "1 0 -1" ] || fail "semver_compare results wrong: $out"
+    # shellcheck disable=SC2016
+    if env TEST_CANONICAL="$CANONICAL" bash -c 'source "$TEST_CANONICAL"; semver_compare 1.2 1.2.3' >/dev/null 2>&1; then
+        fail "semver_compare accepted invalid version"
+    fi
+
+    local root
+    root="$(upgrade_new_root version-cli 0.1.86)"
+    upgrade_run "$root" ok v0.1.87 'read_installed_wait_version "'"${root}"'/usr/local/bin/wait-monitor" 25774' \
+        > "${TEST_ROOT}/upgrade-version-cli.log" 2>&1
+    assert_file_contains "${TEST_ROOT}/upgrade-version-cli.log" "0.1.86"
+
+    # Old binary without version subcommand falls back to the local /api/version endpoint.
+    root="$(upgrade_new_root version-api 0.1.86)"
+    cat > "${root}/usr/local/bin/wait-monitor" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--help" ]; then
+    printf 'Available Commands:\n  server  Start server\n'
+    exit 0
+fi
+printf 'wait-monitor-test\n'
+exit 0
+EOF
+    chmod 755 "${root}/usr/local/bin/wait-monitor"
+    upgrade_run "$root" ok v0.1.87 'UPGRADE_API_VERSION=0.1.86 read_installed_wait_version "'"${root}"'/usr/local/bin/wait-monitor" 25774' \
+        > "${TEST_ROOT}/upgrade-version-api.log" 2>&1
+    assert_file_contains "${TEST_ROOT}/upgrade-version-api.log" "0.1.86"
+}
+
+test_upgrade_already_latest_skips_download() {
+    local root
+    root="$(upgrade_new_root latest 0.1.87)"
+    rp_reset_log
+    upgrade_run "$root" ok v0.1.87 'upgrade_wait' > "${TEST_ROOT}/upgrade-latest.log" 2>&1 \
+        || { cat "${TEST_ROOT}/upgrade-latest.log" >&2; fail "already-latest upgrade should succeed without downloading"; }
+    assert_file_contains "${TEST_ROOT}/upgrade-latest.log" "当前已是最新版本 (v0.1.87)"
+    assert_log_not_contains "wait-linux"
+    assert_log_not_contains "SHA256SUMS"
+}
+
+test_upgrade_new_version_succeeds_and_cleans_residue() {
+    local root stale_tmp stale_install unrelated_tmp
+    root="$(upgrade_new_root new-version 0.1.86)"
+    stale_tmp="${root}/tmp/wait-monitor-upgrade.stale"
+    stale_install="${root}/tmp/wait-monitor-install.stale"
+    unrelated_tmp="${root}/tmp/unrelated-user-file.txt"
+    mkdir -p "$stale_tmp" "$stale_install"
+    printf 'stale' > "${stale_tmp}/old.bin"
+    printf 'stale' > "${stale_install}/old.bin"
+    printf 'keep-me' > "$unrelated_tmp"
+    printf 'old-backup' > "${root}/usr/local/bin/wait-monitor.backup"
+    printf 'old-prev' > "${root}/usr/local/bin/wait-monitor.prev"
+    printf 'legacy-backup' > "${root}/opt/wait-monitor/wait-monitor.backup"
+    printf 'legacy-prev' > "${root}/opt/wait-monitor/wait-monitor.prev"
+
+    rp_reset_log
+    upgrade_run "$root" ok v0.1.87 'upgrade_wait' > "${TEST_ROOT}/upgrade-success.log" 2>&1 \
+        || { cat "${TEST_ROOT}/upgrade-success.log" >&2; fail "new-version upgrade failed"; }
+    assert_file_contains "${TEST_ROOT}/upgrade-success.log" "当前版本 v0.1.86 → 新版本 v0.1.87"
+    assert_file_contains "${TEST_ROOT}/upgrade-success.log" "wait-monitor 升级成功"
+    assert_file_contains "${TEST_ROOT}/upgrade-success.log" "已清理升级临时/残留文件"
+    assert_log_contains "download/v0.1.87/wait-linux-"
+    assert_file_contains "${root}/usr/local/bin/wait-monitor" "wait-monitor-test"
+    assert_file_contains "${root}/etc/systemd/system/wait-monitor.service" \
+        "ExecStartPre=+${root}/usr/local/bin/wait-monitor apply-upgrade"
+
+    assert_path_absent "$stale_tmp"
+    assert_path_absent "$stale_install"
+    assert_path_absent "${root}/usr/local/bin/wait-monitor.backup"
+    assert_path_absent "${root}/usr/local/bin/wait-monitor.prev"
+    assert_path_absent "${root}/opt/wait-monitor/wait-monitor.backup"
+    assert_path_absent "${root}/opt/wait-monitor/wait-monitor.prev"
+    [ -f "$unrelated_tmp" ] || fail "cleanup removed unrelated tmp file"
+    assert_file_contains "${root}/opt/wait-monitor/data/wait.db" "SENTINEL-DB"
+    if find "${root}/tmp" -maxdepth 1 -mindepth 1 -name 'wait-monitor-*' -print -quit | grep -q .; then
+        fail "successful upgrade left wait-monitor temp directories behind in ${root}/tmp"
+    fi
+}
+
+test_upgrade_query_failure_asks_before_download() {
+    local root
+    root="$(upgrade_new_root query-fail-no 0.1.86)"
+    rp_reset_log
+    if printf 'n\n' | upgrade_run "$root" fail v0.1.87 'upgrade_wait' > "${TEST_ROOT}/upgrade-query-no.log" 2>&1; then
+        fail "query failure with interactive 'n' should cancel upgrade"
+    fi
+    assert_file_contains "${TEST_ROOT}/upgrade-query-no.log" "检查最新版本失败"
+    assert_file_contains "${TEST_ROOT}/upgrade-query-no.log" "已取消升级"
+    assert_log_not_contains "wait-linux"
+
+    root="$(upgrade_new_root query-fail-noninteractive 0.1.86)"
+    rp_reset_log
+    if upgrade_run "$root" fail v0.1.87 'NON_INTERACTIVE=1; upgrade_wait' > "${TEST_ROOT}/upgrade-query-noninteractive.log" 2>&1; then
+        fail "non-interactive query failure without --yes should cancel upgrade"
+    fi
+    assert_file_contains "${TEST_ROOT}/upgrade-query-noninteractive.log" "已取消升级"
+    assert_log_not_contains "wait-linux"
+
+    root="$(upgrade_new_root query-fail-yes 0.1.86)"
+    rp_reset_log
+    upgrade_run "$root" fail v0.1.87 'ASSUME_YES=1; upgrade_wait' > "${TEST_ROOT}/upgrade-query-yes.log" 2>&1 \
+        || { cat "${TEST_ROOT}/upgrade-query-yes.log" >&2; fail "query failure with --yes should still upgrade after verification"; }
+    assert_file_contains "${TEST_ROOT}/upgrade-query-yes.log" "将继续下载最新版本"
+    assert_file_contains "${TEST_ROOT}/upgrade-query-yes.log" "wait-monitor 升级成功"
+    assert_log_contains "wait-linux-"
+}
+
+test_upgrade_refuses_downgrade() {
+    local root
+    root="$(upgrade_new_root downgrade 0.1.87)"
+    rp_reset_log
+    if upgrade_run "$root" ok v0.1.86 'upgrade_wait' > "${TEST_ROOT}/upgrade-downgrade.log" 2>&1; then
+        fail "downgrade should be refused"
+    fi
+    assert_file_contains "${TEST_ROOT}/upgrade-downgrade.log" "禁止降级"
+    assert_log_not_contains "wait-linux"
+}
+
+test_upgrade_failure_rolls_back_and_preserves_data() {
+    local root
+    root="$(upgrade_new_root rollback 0.1.86)"
+    rp_reset_log
+    if upgrade_run "$root" ok v0.1.87 'export MOCK_WAIT_ACTIVE=0; upgrade_wait' > "${TEST_ROOT}/upgrade-rollback.log" 2>&1; then
+        fail "upgrade should fail when new service is not active"
+    fi
+    assert_file_contains "${TEST_ROOT}/upgrade-rollback.log" "服务升级后未能启动"
+    assert_file_contains "${TEST_ROOT}/upgrade-rollback.log" "已回滚到备份版本"
+    assert_file_contains "${root}/usr/local/bin/wait-monitor" "0.1.86"
+    assert_file_contains "${root}/opt/wait-monitor/data/wait.db" "SENTINEL-DB"
+    if find "${root}/tmp" -maxdepth 1 -mindepth 1 -name 'wait-monitor-upgrade.*' -print -quit | grep -q .; then
+        fail "successful rollback left upgrade backup directory behind"
+    fi
+}
+
+test_upgrade_rollback_failure_preserves_backup() {
+    local root backup_file
+    root="$(upgrade_new_root rollback-fail 0.1.86)"
+    rp_reset_log
+    if upgrade_run "$root" ok v0.1.87 'export MOCK_WAIT_ACTIVE=0; restore_backup_verified() { return 1; }; upgrade_wait' \
+        > "${TEST_ROOT}/upgrade-rollback-fail.log" 2>&1; then
+        fail "rollback failure should return non-zero"
+    fi
+    assert_file_contains "${TEST_ROOT}/upgrade-rollback-fail.log" "恢复备份失败，已保留备份文件"
+    backup_file="$(find "${root}/tmp" -maxdepth 2 -name 'wait-monitor.backup' -print -quit)"
+    [ -n "$backup_file" ] || fail "failed rollback did not preserve backup file"
+    assert_file_contains "$backup_file" "0.1.86"
+    assert_file_contains "${root}/opt/wait-monitor/data/wait.db" "SENTINEL-DB"
+}
+
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/wait-installer-smoke.XXXXXX")"
 cleanup() {
     rm -rf "$TEST_ROOT"
@@ -2081,6 +2303,13 @@ test_systemd_self_upgrade_hook
 test_verify_binary_compatible_captures_exit_without_timeout
 
 setup_reverse_proxy_fixture
+test_upgrade_version_comparison_and_detection
+test_upgrade_already_latest_skips_download
+test_upgrade_new_version_succeeds_and_cleans_residue
+test_upgrade_query_failure_asks_before_download
+test_upgrade_refuses_downgrade
+test_upgrade_failure_rolls_back_and_preserves_data
+test_upgrade_rollback_failure_preserves_backup
 test_install_default_creates_no_reverse_proxy
 test_caddy_configure_is_idempotent
 test_caddy_validate_and_reload_failure_roll_back

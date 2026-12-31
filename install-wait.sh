@@ -1097,6 +1097,200 @@ stop_service_quickly() {
     return 1
 }
 
+# ── Upgrade version helpers ────────────────────────────────
+# semver_compare <vX.Y.Z|X.Y.Z> <vA.B.C|A.B.C>
+# 输出 1（前者更新）、0（相同）、-1（前者更旧）；格式无效时返回非 0。
+semver_compare() {
+    local left="${1#v}" right="${2#v}"
+    local l_major l_minor l_patch r_major r_minor r_patch
+    if [[ ! "$left" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        return 1
+    fi
+    l_major="${BASH_REMATCH[1]}"
+    l_minor="${BASH_REMATCH[2]}"
+    l_patch="${BASH_REMATCH[3]}"
+    if [[ ! "$right" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        return 1
+    fi
+    r_major="${BASH_REMATCH[1]}"
+    r_minor="${BASH_REMATCH[2]}"
+    r_patch="${BASH_REMATCH[3]}"
+    l_major=$((10#$l_major)); l_minor=$((10#$l_minor)); l_patch=$((10#$l_patch))
+    r_major=$((10#$r_major)); r_minor=$((10#$r_minor)); r_patch=$((10#$r_patch))
+    if [ "$l_major" -ne "$r_major" ]; then
+        if [ "$l_major" -gt "$r_major" ]; then echo 1; else echo -1; fi
+        return 0
+    fi
+    if [ "$l_minor" -ne "$r_minor" ]; then
+        if [ "$l_minor" -gt "$r_minor" ]; then echo 1; else echo -1; fi
+        return 0
+    fi
+    if [ "$l_patch" -ne "$r_patch" ]; then
+        if [ "$l_patch" -gt "$r_patch" ]; then echo 1; else echo -1; fi
+        return 0
+    fi
+    echo 0
+}
+
+# 读取当前已安装版本（输出不带 v 前缀的 X.Y.Z）。
+# 优先调用新版二进制的 `version` 子命令（离线、无需访问 Web/HTTP）；
+# 旧版二进制没有该子命令时，回退到本机 127.0.0.1 的 /api/version。
+read_installed_wait_version() {
+    local binary_path="$1"
+    local port="$2"
+    local help_output="" candidate="" api_output=""
+
+    if [ -x "$binary_path" ] && [ ! -L "$binary_path" ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            help_output="$(timeout 5s "$binary_path" --help 2>/dev/null || true)"
+        else
+            help_output="$("$binary_path" --help 2>/dev/null || true)"
+        fi
+        if printf '%s\n' "$help_output" | grep -Eq '^[[:space:]]+version([[:space:]]|$)'; then
+            if command -v timeout >/dev/null 2>&1; then
+                candidate="$(timeout 5s "$binary_path" version 2>/dev/null || true)"
+            else
+                candidate="$("$binary_path" version 2>/dev/null || true)"
+            fi
+            candidate="$(printf '%s\n' "$candidate" | tr -d '\r' | head -n 1)"
+            if [[ "$candidate" =~ v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+                printf '%s\n' "${BASH_REMATCH[1]}"
+                return 0
+            fi
+        fi
+    fi
+
+    if [[ "$port" =~ ^[0-9]+$ ]]; then
+        api_output="$(curl -fsS --connect-timeout 3 --max-time 5 "http://127.0.0.1:${port}/api/version" 2>/dev/null || true)"
+        candidate="$(printf '%s' "$api_output" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        if [[ "$candidate" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# 查询发布源最新正式 Release 的版本 tag（vX.Y.Z）。
+# 使用 RELEASE_REPO_URL/<latest> 的重定向结果，因此自动兼容
+# WAIT_MAIN_RELEASE_REPO_URL 覆盖；不调用可能受限流的 GitHub API。
+read_latest_release_version() {
+    if [ -n "$RELEASE_VERSION" ]; then
+        printf '%s\n' "$RELEASE_VERSION"
+        return 0
+    fi
+    local latest_url="${RELEASE_REPO_URL}/latest"
+    local effective="" base_authority eff_authority tag
+    effective="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --silent --show-error --location --connect-timeout 15 --max-time 30 \
+        -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+    base_authority="${RELEASE_REPO_URL#https://}"
+    base_authority="${base_authority%%/*}"
+    if [[ "$effective" != https://* ]]; then
+        return 1
+    fi
+    eff_authority="${effective#https://}"
+    eff_authority="${eff_authority%%/*}"
+    if [ "$eff_authority" != "$base_authority" ]; then
+        return 1
+    fi
+    tag="${effective##*/}"
+    if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s\n' "$tag"
+        return 0
+    fi
+    return 1
+}
+
+untrack_tmp_dir() {
+    local target="$1" item
+    local -a kept=()
+    for item in "${TMP_DIRS[@]+"${TMP_DIRS[@]}"}"; do
+        if [ "$item" != "$target" ]; then
+            kept+=("$item")
+        fi
+    done
+    TMP_DIRS=("${kept[@]}")
+}
+
+# 仅在升级成功后调用：清理本次暂存目录、旧备份文件以及本脚本历史残留的
+# /tmp 临时文件。绝不触碰 DATA_DIR / SERVICE_DATA_DIR 用户数据。
+cleanup_upgrade_residue() {
+    local current_stage="${1:-}"
+    local count=0 total_kb=0 names="" path pattern size_kb tmp_root
+    local -a candidates=()
+
+    if [ -n "$current_stage" ]; then
+        candidates+=("$current_stage")
+    fi
+    candidates+=(
+        "${BINARY_PATH}.backup"
+        "${BINARY_PATH}.prev"
+        "${LEGACY_BINARY_PATH}.backup"
+        "${LEGACY_BINARY_PATH}.prev"
+    )
+    tmp_root="${TMPDIR:-/tmp}"
+    tmp_root="${tmp_root%/}"
+    if [ -d "$tmp_root" ]; then
+        shopt -s nullglob
+        for pattern in \
+            "wait-monitor-upgrade.*" \
+            "wait-monitor-install.*" \
+            "wait-checksums.*" \
+            "wait-monitor-verify.*" \
+            "wait-pubkey.*" \
+            "wait-sig.*" \
+            "wait-service-hook.*"
+        do
+            for path in "$tmp_root"/$pattern; do
+                candidates+=("$path")
+            done
+        done
+        shopt -u nullglob
+    fi
+
+    for path in "${candidates[@]+"${candidates[@]}"}"; do
+        [ -n "$path" ] || continue
+        case "$path" in
+            "$DATA_DIR"|"$SERVICE_DATA_DIR"|"$DATA_DIR/data"|"$DATA_DIR/data/"*) continue ;;
+        esac
+        if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+            continue
+        fi
+        case "$path" in
+            *.backup|*.prev)
+                if [ -L "$path" ] || [ ! -f "$path" ]; then
+                    continue
+                fi
+                ;;
+        esac
+        size_kb="$(du -sk "$path" 2>/dev/null | awk '{print $1}' || true)"
+        [[ "$size_kb" =~ ^[0-9]+$ ]] || size_kb=0
+        if [ -L "$path" ] || [ -f "$path" ]; then
+            rm -f -- "$path" || continue
+        elif [ -d "$path" ]; then
+            rm -rf -- "$path" || continue
+        else
+            continue
+        fi
+        total_kb=$((total_kb + size_kb))
+        count=$((count + 1))
+        names="${names:+${names}, }${path}"
+    done
+
+    if [ "$count" -eq 0 ]; then
+        info "  未发现需要清理的升级临时/残留文件"
+        return 0
+    fi
+    local human
+    if [ "$total_kb" -ge 1024 ]; then
+        human="$((total_kb / 1024)) MB"
+    else
+        human="${total_kb} KB"
+    fi
+    ok "已清理升级临时/残留文件 ${count} 项，释放约 ${human}: ${names}"
+}
+
 # ── Upgrade ────────────────────────────────────────────────
 upgrade_wait() {
     echo
@@ -1155,7 +1349,62 @@ upgrade_wait() {
     local arch file_name download_url stage_dir
     arch="$(detect_arch)"
     file_name="wait-linux-${arch}"
-    download_url="$(build_download_url "$file_name")"
+    download_url=""
+
+    local installed_version="" latest_version="" latest_display="" compare
+    installed_version="$(read_installed_wait_version "$backup_source" "$current_port" || true)"
+    if [ -n "$installed_version" ]; then
+        installed_version="${installed_version#v}"
+        ok "当前已安装版本: v${installed_version}"
+    else
+        warn "无法读取当前已安装版本（二进制不支持 version 子命令且本地 /api/version 不可用）"
+    fi
+
+    step "检查最新版本..."
+    if ! latest_version="$(read_latest_release_version)"; then
+        warn "检查最新版本失败：无法访问发布源（请检查网络连接、代理设置或 GitHub 限流）"
+        warn "发布源: ${RELEASE_REPO_URL}/latest"
+        if ! prompt_yes_no "无法确认最新版本，是否仍要下载并升级？" "N"; then
+            info "已取消升级（未下载任何文件）"
+            return 1
+        fi
+        warn "将继续下载最新版本，下载后仍会执行签名与 SHA256 校验"
+    else
+        latest_version="${latest_version#v}"
+        latest_display="v${latest_version}"
+        if [ -z "$installed_version" ]; then
+            if ! prompt_yes_no "无法比较当前版本与最新版本 (${latest_display})，是否仍要下载并升级？" "N"; then
+                info "已取消升级（未下载任何文件）"
+                return 1
+            fi
+        else
+            local current_display="v${installed_version}"
+            if ! compare="$(semver_compare "$latest_version" "$installed_version")"; then
+                err "版本号格式无效，无法比较版本: 当前 ${current_display}，远程 ${latest_display}"
+                return 1
+            fi
+            case "$compare" in
+                0)
+                    ok "当前已是最新版本 (${current_display})"
+                    return 0
+                    ;;
+                -1)
+                    err "检测到远程版本 (${latest_display}) 低于当前已安装版本 (${current_display})，禁止降级"
+                    return 1
+                    ;;
+                1)
+                    info "发现新版本: 当前版本 ${current_display} → 新版本 ${latest_display}"
+                    ;;
+            esac
+        fi
+        # 固定下载到刚刚检查过的 tag，避免 latest 在校验后漂移。
+        RELEASE_VERSION="${latest_display}"
+        download_url="$(build_download_url "$file_name")"
+    fi
+
+    if [ -z "$download_url" ]; then
+        download_url="$(build_download_url "$file_name")"
+    fi
     stage_dir="$(make_private_temp_dir "wait-monitor-upgrade")"
     TMP_DIRS+=("$stage_dir")
 
@@ -1197,8 +1446,17 @@ upgrade_wait() {
 
     if ! install_binary_safe "$TMP_DOWNLOAD_PATH" "$BINARY_PATH"; then
         err "安装新二进制失败，正在恢复"
+        local install_rollback_ok=1
         if [ "$migrating_legacy" -eq 0 ]; then
-            restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败"
+            restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || install_rollback_ok=0
+        fi
+        if [ "$install_rollback_ok" -eq 1 ]; then
+            rm -rf "$stage_dir"
+            TMP_DOWNLOAD_PATH=""
+        else
+            err "恢复备份校验失败，已保留备份文件: ${backup_path}"
+            untrack_tmp_dir "$stage_dir"
+            TMP_DOWNLOAD_PATH=""
         fi
         systemctl start "${SERVICE_NAME}.service" || true
         return 1
@@ -1245,19 +1503,17 @@ upgrade_wait() {
         if [ -f "$LEGACY_BINARY_PATH" ] && [ ! -L "$LEGACY_BINARY_PATH" ]; then
             rm -f "$LEGACY_BINARY_PATH"
         fi
-        if [ -f "${LEGACY_BINARY_PATH}.backup" ] && [ ! -L "${LEGACY_BINARY_PATH}.backup" ]; then
-            rm -f "${LEGACY_BINARY_PATH}.backup"
-        fi
-        rm -rf "$stage_dir"
         TMP_DOWNLOAD_PATH=""
+        cleanup_upgrade_residue "$stage_dir"
     else
         err "服务升级后未能启动"
         warn "正在回滚到备份版本..."
+        local rollback_ok=1
         if [ "$migrating_legacy" -eq 1 ]; then
             rm -f "$BINARY_PATH"
-            restore_backup_verified "$backup_path" "$LEGACY_BINARY_PATH" "$backup_hash" || err "恢复旧路径备份校验失败"
+            restore_backup_verified "$backup_path" "$LEGACY_BINARY_PATH" "$backup_hash" || rollback_ok=0
         else
-            restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败"
+            restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || rollback_ok=0
         fi
         if [ -n "$service_file_backup" ] && [ -f "$service_file_backup" ]; then
             install_root_file "$service_file_backup" "$service_file" 0644
@@ -1270,6 +1526,15 @@ upgrade_wait() {
         systemctl daemon-reload
         configure_binary_runtime_privileges "$current_port" || true
         systemctl start "${SERVICE_NAME}.service" || true
+        if [ "$rollback_ok" -eq 1 ]; then
+            ok "已回滚到备份版本，原服务已恢复"
+            rm -rf "$stage_dir"
+            TMP_DOWNLOAD_PATH=""
+        else
+            err "恢复备份失败，已保留备份文件: ${backup_path}"
+            untrack_tmp_dir "$stage_dir"
+            TMP_DOWNLOAD_PATH=""
+        fi
         return 1
     fi
 }
