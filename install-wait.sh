@@ -896,7 +896,8 @@ install_binary() {
 # ReadWritePaths 放的是整个状态目录而不只是 data/：还原流程会在 WorkingDirectory
 # 下直接 rename ./data -> ./data.old.tmp 并写 ./backup/（dbcore.go 里的原子交换），
 # 只放开 data/ 会让还原在最后一步失败。二进制现已隔离到 /usr/local/bin/wait-monitor
-# （root:root 0755），不在 ReadWritePaths 内。
+# （root:root 0755），主服务用户无法写入；为支持面板内在线升级，仅额外放开
+# BINARY_DIR 给 root 身份的 ExecStartPre 钩子（+ 前缀），主进程仍受目录权限限制。
 # review-2026-07-26 P1-10 / [S-H2] / [S-M2]
 create_systemd_service() {
     local port="$1"
@@ -912,6 +913,8 @@ After=network.target
 
 [Service]
 Type=simple
+Environment=WAIT_MONITOR_SELF_UPGRADE=1
+ExecStartPre=+${BINARY_PATH} apply-upgrade
 ExecStart=${BINARY_PATH} server -l 0.0.0.0:${port}
 WorkingDirectory=${DATA_DIR}
 Restart=always
@@ -932,7 +935,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=true
 SystemCallArchitectures=native
 MemoryDenyWriteExecute=true
-ReadWritePaths=${DATA_DIR}
+ReadWritePaths=${DATA_DIR} ${BINARY_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -968,8 +971,51 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=true
 SystemCallArchitectures=native
 MemoryDenyWriteExecute=true
-ReadWritePaths=${writable_path}
+ReadWritePaths=${writable_path} ${BINARY_DIR}
 EOF
+}
+
+# 确保已有 systemd 主 unit 具备在线升级钩子（升级自旧版本时补写）。
+# 保留管理员自定义的其它行，只插入缺失的两行；失败不阻止本次脚本升级。
+ensure_self_upgrade_hook() {
+    local service_file="$1"
+    [ -f "$service_file" ] || return 0
+    if [ -L "$service_file" ]; then
+        return 1
+    fi
+    local hook_line="ExecStartPre=+${BINARY_PATH} apply-upgrade"
+    local env_line="Environment=WAIT_MONITOR_SELF_UPGRADE=1"
+    if grep -Fq "$hook_line" "$service_file" && grep -Fq "$env_line" "$service_file"; then
+        return 0
+    fi
+    local tmp_file
+    tmp_file="$(make_private_temp_file "wait-service-hook")"
+    TMP_FILES+=("$tmp_file")
+    if ! awk -v hook="$hook_line" -v envline="$env_line" '
+        { lines[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (lines[i] == hook) has_hook = 1
+                if (lines[i] == envline) has_env = 1
+            }
+            for (i = 1; i <= NR; i++) {
+                print lines[i]
+                if (lines[i] == "[Service]") {
+                    if (!has_env && !env_added) { print envline; env_added = 1 }
+                    if (!has_hook && !hook_added) { print hook; hook_added = 1 }
+                }
+            }
+        }
+    ' "$service_file" > "$tmp_file"; then
+        rm -f "$tmp_file"
+        return 1
+    fi
+    if ! install_root_file "$tmp_file" "$service_file" 0644; then
+        rm -f "$tmp_file"
+        return 1
+    fi
+    rm -f "$tmp_file"
+    return 0
 }
 
 # ── Access info ────────────────────────────────────────────
@@ -1168,6 +1214,17 @@ upgrade_wait() {
         cp -p "$service_file" "$service_file_backup"
         sed "s|^ExecStart=${LEGACY_BINARY_PATH}|ExecStart=${BINARY_PATH}|" "$service_file_backup" > "${stage_dir}/${SERVICE_NAME}.service.migrated"
         install_root_file "${stage_dir}/${SERVICE_NAME}.service.migrated" "$service_file" 0644
+    fi
+
+    # 为旧版本 unit 补写在线升级钩子（ExecStartPre=+... apply-upgrade）；保留其它自定义行。
+    if [ -f "$service_file" ] && [ ! -L "$service_file" ]; then
+        if [ -z "$service_file_backup" ]; then
+            service_file_backup="${stage_dir}/${SERVICE_NAME}.service.backup"
+            cp -p "$service_file" "$service_file_backup"
+        fi
+        if ! ensure_self_upgrade_hook "$service_file"; then
+            warn "未能写入 systemd 在线升级钩子（ExecStartPre），面板内在线升级可能不可用；请检查 ${service_file}"
+        fi
     fi
 
     # 保留管理员维护的主 unit（bind 地址、Group、Environment、ExecStart flags 等），

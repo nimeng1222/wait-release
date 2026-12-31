@@ -418,11 +418,15 @@ test_systemd_directives_and_symlink_rejection() {
         || fail "missing CapabilityBoundingSet for low port"
 
     local directive
+    # shellcheck disable=SC2016
     for directive in \
         'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' \
         'RestrictNamespaces=true' \
         'SystemCallArchitectures=native' \
-        'MemoryDenyWriteExecute=true'
+        'MemoryDenyWriteExecute=true' \
+        'Environment=WAIT_MONITOR_SELF_UPGRADE=1' \
+        'ExecStartPre=+${BINARY_PATH} apply-upgrade' \
+        'ReadWritePaths=${DATA_DIR} ${BINARY_DIR}'
     do
         assert_file_contains "$CANONICAL" "$directive"
     done
@@ -441,6 +445,33 @@ test_systemd_directives_and_symlink_rejection() {
         fail "install_binary_safe unexpectedly overwrote symlink"
     fi
     [[ "$(cat "$sentinel")" == "KEEP" ]] || fail "install_binary_safe modified symlink target"
+}
+
+test_systemd_self_upgrade_hook() {
+    local unit="${TEST_ROOT}/custom-wait-monitor.service"
+    cat > "$unit" <<'EOF'
+[Unit]
+Description=Custom Wait Monitor
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wait-monitor server -l 0.0.0.0:8443 --extra-flag keep-me
+User=wait-monitor
+EOF
+    # shellcheck disable=SC2016
+    env TEST_CANONICAL="$CANONICAL" TEST_UNIT="$unit" bash -c '
+        set -euo pipefail
+        source "$TEST_CANONICAL"
+        SYSTEMD_UNIT_DIR="$(dirname "$TEST_UNIT")"
+        ensure_self_upgrade_hook "$TEST_UNIT"
+        ensure_self_upgrade_hook "$TEST_UNIT"
+    ' || fail "ensure_self_upgrade_hook failed"
+    assert_file_contains "$unit" "Environment=WAIT_MONITOR_SELF_UPGRADE=1"
+    assert_file_contains "$unit" "ExecStartPre=+/usr/local/bin/wait-monitor apply-upgrade"
+    assert_file_contains "$unit" "ExecStart=/usr/local/bin/wait-monitor server -l 0.0.0.0:8443 --extra-flag keep-me"
+    [ "$(grep -Fc 'ExecStartPre=+/usr/local/bin/wait-monitor apply-upgrade' "$unit")" -eq 1 ] \
+        || fail "ensure_self_upgrade_hook duplicated ExecStartPre"
+    [ "$(grep -Fc 'Environment=WAIT_MONITOR_SELF_UPGRADE=1' "$unit")" -eq 1 ] \
+        || fail "ensure_self_upgrade_hook duplicated Environment"
 }
 
 test_verify_binary_compatible_captures_exit_without_timeout() {
@@ -2046,6 +2077,7 @@ test_signed_sha256sums_verification
 test_startup_env_validation
 test_service_account_failure_requires_wait_allow_root
 test_systemd_directives_and_symlink_rejection
+test_systemd_self_upgrade_hook
 test_verify_binary_compatible_captures_exit_without_timeout
 
 setup_reverse_proxy_fixture
