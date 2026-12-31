@@ -380,7 +380,7 @@ nimeng1222/wait-release -> Actions -> Unified Release -> Run workflow
 | `main_version` / `agent_version` | 空 | 显式指定版本时使用，例如 `v0.1.35` |
 | `force_agent_release` | `false` | Agent 源码未变化时仍创建一个单调递增的新 Agent release |
 
-workflow 会固定使用 Node 22、Go 1.26.11 和已验证签名的 Zig 0.14.1；正式发布还要求三个所选源码 commit 都已有成功的 `test` check-run。构建完成后会验证 `SHA256SUMS.txt`、主控/Agent 二进制签名和远端 draft 资产，并把 unsigned/signed artifact 短期留档。
+workflow 会固定使用 Node 22、Go 1.26.12 和已验证签名的 Zig 0.14.1；正式发布还要求三个所选源码 commit 都已有成功的 `test` check-run。构建完成后会验证 `SHA256SUMS.txt`、主控/Agent 二进制签名和远端 draft 资产，并把 unsigned/signed artifact 短期留档。
 
 ## 安全说明
 
