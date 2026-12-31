@@ -36,6 +36,7 @@ rm -rf "${tmpdir}"
 - 查看状态、日志、重启或停止服务
 - 卸载 Agent
 - 反向代理管理（可选：Caddy / Nginx，见下文「反向代理（可选）」）
+- 重置管理员密码（默认 `admin`，隐藏输入 + 二次确认）
 
 默认安装信息：
 
@@ -60,6 +61,18 @@ http://<server-ip>:25774
 ```
 
 首次成功登录后，服务端会自动删除该初始凭据文件。
+
+如果卸载后保留了数据目录再重装（或首次登录后忘记密码），初始密码**不会**重新生成：
+安装脚本会提示已有旧数据、沿用原账户，此时可用「重置管理员密码」重新设置：
+
+```bash
+sudo bash install-wait.sh --reset-password           # 默认用户 admin
+sudo bash install-wait.sh --reset-password operator  # 指定用户名
+```
+
+密码在终端隐藏输入并二次确认（至少 8 位），通过 stdin 传给
+`wait-monitor chpasswd --user <user> --password-stdin`，不会出现在命令行参数或 shell 历史中；
+重置成功后该用户已有的登录会话会失效，需要用新密码重新登录。
 
 ## 安装指定版本
 
@@ -134,12 +147,17 @@ sudo bash install-wait.sh --remove-reverse-proxy
 sudo bash install-wait.sh --remove-reverse-proxy --restore-public-port
 ```
 
-卸载主程序（非交互必须带 `--yes`，默认联动清除本脚本管理的反代配置）：
+卸载主程序（非交互必须带 `--yes`，默认联动清除本脚本管理的反代配置，默认保留数据目录）：
 
 ```bash
 sudo bash install-wait.sh --uninstall --yes
 sudo bash install-wait.sh --uninstall --yes --keep-reverse-proxy   # 保留反代配置
+sudo bash install-wait.sh --uninstall --yes --keep-data            # 保留数据目录（默认）
+sudo bash install-wait.sh --uninstall --yes --purge-data           # 同时删除 /opt/wait-monitor/data（不可恢复）
 ```
+
+交互式卸载会明确询问是否同时删除数据目录 `/opt/wait-monitor/data`（数据库、凭证等），默认保留；
+`--yes` 不会隐式删除数据。卸载结束会说明保留了哪些、删除了哪些。
 
 参数一览（`sudo bash install-wait.sh --help` 也会打印）：
 
@@ -157,6 +175,8 @@ sudo bash install-wait.sh --uninstall --yes --keep-reverse-proxy   # 保留反�
 | `--reverse-proxy-status` | 查看当前反代状态与配置路径 |
 | `--uninstall` | 非交互卸载主程序，必须配合 `--yes` |
 | `--keep-reverse-proxy` | 卸载时保留反向代理配置 |
+| `--keep-data` / `--purge-data` | 与 `--uninstall` 一起使用：保留（默认）或删除数据目录 `/opt/wait-monitor/data`（不可恢复） |
+| `--reset-password [user]` | 重置管理员密码（默认 `admin`）；隐藏输入 + 二次确认，密码经 stdin 传递 |
 
 ### 两种反代各自做什么
 

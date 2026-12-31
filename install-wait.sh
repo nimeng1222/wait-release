@@ -59,6 +59,8 @@ RP_RUN_CERTBOT="ask"          # ask | yes | no
 KEEP_REVERSE_PROXY=0
 RP_REMOVED_CADDY=0
 RP_REMOVED_NGINX=0
+RESET_PASSWORD_USER="admin"
+PURGE_DATA="ask"              # ask | yes | no（仅 --uninstall 使用）
 
 # ── Reverse proxy paths (optional feature) ─────────────────
 # 所有路径都是变量，测试在 source 之后覆盖它们即可在临时目录里跑完整流程。
@@ -697,6 +699,12 @@ is_installed() {
     [ -f "$BINARY_PATH" ] || [ -f "$LEGACY_BINARY_PATH" ]
 }
 
+# 数据目录里除初始凭据文件外是否已有内容（数据库等旧数据）。
+data_dir_has_existing_data() {
+    [ -d "$SERVICE_DATA_DIR" ] || return 1
+    find "$SERVICE_DATA_DIR" -mindepth 1 -maxdepth 1 ! -name 'initial-admin-credentials.json' -print -quit 2>/dev/null | grep -q .
+}
+
 # ── Dependencies ───────────────────────────────────────────
 install_dependencies() {
     if command -v curl >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
@@ -831,7 +839,7 @@ _do_install() {
         echo
         step "获取初始密码..."
         sleep 5
-        local credential_file="${DATA_DIR}/data/initial-admin-credentials.json"
+        local credential_file="${SERVICE_DATA_DIR}/initial-admin-credentials.json"
         local username=""
         local password=""
         if [ -f "$credential_file" ]; then
@@ -839,7 +847,14 @@ _do_install() {
             password=$(sed -n 's/.*"password":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1 || true)
         fi
         if [ -z "$password" ]; then
-            warn "未能读取初始凭据文件，请检查 ${credential_file}"
+            if [ ! -f "$credential_file" ] && data_dir_has_existing_data; then
+                warn "检测到已有旧数据（${SERVICE_DATA_DIR}），已沿用原账户；初始密码只在首次全新安装时生成"
+                info "  首次成功登录后凭据文件也会被删除；如需重新登录，请使用「重置管理员密码」功能"
+                info "  例如: ${CYAN}sudo bash install-wait.sh --reset-password${NC}"
+            else
+                warn "未能读取初始凭据文件，请检查 ${credential_file}"
+                info "  如需重新设置管理员密码，请使用「重置管理员密码」功能: ${CYAN}sudo bash install-wait.sh --reset-password${NC}"
+            fi
         fi
         show_access_info "$username" "$password" "$LISTEN_PORT" "$credential_file"
     else
@@ -987,6 +1002,7 @@ show_access_info() {
     info "    状态: ${CYAN}systemctl status $SERVICE_NAME${NC}"
     info "    日志: ${CYAN}journalctl -u $SERVICE_NAME -f${NC}"
     info "    重启: ${CYAN}systemctl restart $SERVICE_NAME${NC}"
+    info "    重置管理员密码: ${CYAN}sudo bash install-wait.sh --reset-password${NC}"
     echo
 }
 
@@ -1194,14 +1210,194 @@ upgrade_wait() {
     fi
 }
 
+# ── Reset admin password ───────────────────────────────────
+rp_validate_username() {
+    local name="$1"
+    [ -n "$name" ] || return 1
+    [ "${#name}" -le 64 ] || return 1
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]
+}
+
+rp_read_hidden_password() {
+    local prompt_text="$1" out_var="$2" value=""
+    printf '  %b%s%b: ' "$CYAN" "$prompt_text" "$NC"
+    if ! IFS= read -r -s value; then
+        printf '\n'
+        return 1
+    fi
+    printf '\n'
+    printf -v "$out_var" '%s' "$value"
+}
+
+# 隐藏输入 + 二次确认；密码只保存在 shell 变量中，不进入命令行参数或历史。
+rp_prompt_new_password() {
+    local out_var="$1" first="" confirm=""
+    for _ in 1 2 3; do
+        if ! rp_read_hidden_password "请输入新密码（至少 8 位，输入时不回显）" first; then
+            err "无法读取密码输入（需要交互式终端，或通过 stdin 提供密码）"
+            return 1
+        fi
+        if [ -z "$first" ]; then
+            err "密码不能为空"
+            continue
+        fi
+        if [ "${#first}" -lt 8 ]; then
+            err "密码长度至少 8 位"
+            continue
+        fi
+        if ! rp_read_hidden_password "请再次输入新密码以确认" confirm; then
+            err "无法读取密码确认输入"
+            return 1
+        fi
+        if [ "$first" != "$confirm" ]; then
+            err "两次输入的密码不一致，请重试"
+            continue
+        fi
+        printf -v "$out_var" '%s' "$first"
+        return 0
+    done
+    err "密码输入失败次数过多，已取消"
+    return 1
+}
+
+# reset_admin_password [用户名]：以服务运行用户身份、在 DATA_DIR 下调用
+# wait-monitor chpasswd --user <user> --password-stdin（密码经 stdin 传递）。
+reset_admin_password() {
+    local username="${1:-admin}"
+    local binary_path="" service_user="" password="" output="" status=0
+    local output_line
+    echo
+    step "重置管理员密码"
+    echo
+    if ! rp_validate_username "$username"; then
+        err "用户名格式无效: ${username}"
+        info "  用户名只能包含字母、数字、点、下划线、@ 和连字符，且不能以连字符开头"
+        return 2
+    fi
+    if [ -x "$BINARY_PATH" ]; then
+        binary_path="$BINARY_PATH"
+    elif [ -x "$LEGACY_BINARY_PATH" ]; then
+        binary_path="$LEGACY_BINARY_PATH"
+    else
+        err "未检测到 wait-monitor 可执行文件，请先安装"
+        return 1
+    fi
+    if [ ! -f "${SERVICE_DATA_DIR}/wait.db" ]; then
+        err "未找到数据库文件 ${SERVICE_DATA_DIR}/wait.db"
+        info "  请确认 wait-monitor 已安装并至少启动过一次（WorkingDirectory 为 ${DATA_DIR}）"
+        return 1
+    fi
+
+    service_user="$(current_service_user 2>/dev/null || true)"
+    [ -n "$service_user" ] || service_user="root"
+    if [ "$service_user" != "root" ] && ! id -u "$service_user" >/dev/null 2>&1; then
+        warn "服务用户 ${service_user} 不存在，将以 root 身份执行重置"
+        service_user="root"
+    fi
+
+    if ! rp_prompt_new_password password; then
+        return 1
+    fi
+
+    # 密码经管道传入 stdin；不会出现在进程命令行参数中。
+    if [ "$service_user" != "root" ] && command -v runuser >/dev/null 2>&1; then
+        output="$(printf '%s\n' "$password" | (cd "$DATA_DIR" && runuser -u "$service_user" -- "$binary_path" chpasswd --user "$username" --password-stdin) 2>&1)" || status=$?
+    elif [ "$service_user" != "root" ] && command -v su >/dev/null 2>&1; then
+        # shellcheck disable=SC2016
+        output="$(printf '%s\n' "$password" | (cd "$DATA_DIR" && su -s /bin/sh "$service_user" -c 'cd "$1" && exec "$2" chpasswd --user "$3" --password-stdin' _ "$DATA_DIR" "$binary_path" "$username") 2>&1)" || status=$?
+    else
+        if [ "$service_user" != "root" ]; then
+            warn "缺少 runuser/su，无法切换到服务用户 ${service_user}，将以 root 身份执行重置"
+        fi
+        output="$(printf '%s\n' "$password" | (cd "$DATA_DIR" && "$binary_path" chpasswd --user "$username" --password-stdin) 2>&1)" || status=$?
+    fi
+    unset password
+
+    if [ "$status" -ne 0 ]; then
+        err "重置管理员密码失败（wait-monitor chpasswd 退出码 ${status}）"
+        if [ -n "$output" ]; then
+            while IFS= read -r output_line; do
+                [ -n "$output_line" ] && info "  ${output_line}"
+            done <<EOF
+${output}
+EOF
+        fi
+        case "$output" in
+            *"not found"*|*"不存在"*) info "  原因：用户 ${username} 不存在（默认管理员用户名通常是 admin，可尝试 --reset-password admin）" ;;
+            *"database file does not exist"*) info "  原因：数据库文件不存在（${SERVICE_DATA_DIR}/wait.db）" ;;
+            *"permission denied"*|*"read-only"*|*"unable to open database"*) info "  原因：权限不足，请确认服务用户 ${service_user} 对 ${SERVICE_DATA_DIR} 有读写权限" ;;
+        esac
+        info "  可手动排查: cd ${DATA_DIR} && sudo -u ${service_user} ${binary_path} chpasswd --user ${username} --password-stdin"
+        return 1
+    fi
+
+    ok "管理员 ${username} 的密码已重置"
+    info "  请使用新密码登录；该用户已有的登录会话已失效，需要重新登录"
+    echo
+    return 0
+}
+
 # ── Uninstall ──────────────────────────────────────────────
+# 交互询问或按 CLI 选项决定是否删除数据目录（--yes 不隐含删除数据）。
+uninstall_should_purge_data() {
+    case "$PURGE_DATA" in
+        yes) return 0 ;;
+        no) return 1 ;;
+        ask)
+            if [ "$NON_INTERACTIVE" = "1" ]; then
+                return 1
+            fi
+            prompt_yes_no "是否同时删除数据目录 ${SERVICE_DATA_DIR}（数据库、凭证等，删除后不可恢复）？" N "$RED"
+            return $?
+            ;;
+    esac
+    return 1
+}
+
+uninstall_purge_data_dir() {
+    case "$SERVICE_DATA_DIR" in
+        ""|"/"|"$DATA_DIR"|"${DATA_DIR}/")
+            err "拒绝删除异常数据目录路径: ${SERVICE_DATA_DIR}"
+            return 1
+            ;;
+    esac
+    if [ -L "$SERVICE_DATA_DIR" ]; then
+        err "数据目录 ${SERVICE_DATA_DIR} 是符号链接，拒绝删除"
+        return 1
+    fi
+    if [ -e "$SERVICE_DATA_DIR" ]; then
+        if ! rm -rf "$SERVICE_DATA_DIR"; then
+            err "删除数据目录失败: ${SERVICE_DATA_DIR}"
+            return 1
+        fi
+    fi
+    rmdir "$DATA_DIR" 2>/dev/null || true
+    return 0
+}
+
 uninstall_wait() {
     echo
     step "卸载 wait-monitor"
     echo
 
+    local data_dir_present=0 purge_data=0
+    if [ -e "$SERVICE_DATA_DIR" ] || [ -L "$SERVICE_DATA_DIR" ]; then
+        data_dir_present=1
+    fi
+
     if ! is_installed; then
         warn "wait-monitor 未安装"
+        if [ "$data_dir_present" = "1" ]; then
+            if uninstall_should_purge_data; then
+                if ! uninstall_purge_data_dir; then
+                    return 1
+                fi
+                ok "数据目录已删除: ${SERVICE_DATA_DIR}"
+            else
+                info "  数据目录保留在 ${CYAN}${SERVICE_DATA_DIR}${NC}"
+                info "    如需彻底清除: ${CYAN}sudo bash install-wait.sh --uninstall --yes --purge-data${NC}"
+            fi
+        fi
         echo
         rp_cleanup_on_uninstall
         return 0
@@ -1211,6 +1407,10 @@ uninstall_wait() {
         info "  已取消"
         echo
         return 0
+    fi
+
+    if [ "$data_dir_present" = "1" ] && uninstall_should_purge_data; then
+        purge_data=1
     fi
 
     if check_systemd; then
@@ -1230,13 +1430,32 @@ uninstall_wait() {
         rm -f "$LEGACY_BINARY_PATH"
     fi
     ok "二进制文件已删除"
-    rmdir "$DATA_DIR" 2>/dev/null || warn "数据目录 $DATA_DIR 不为空，已保留"
+
+    if [ "$purge_data" = "1" ]; then
+        if ! uninstall_purge_data_dir; then
+            rp_cleanup_on_uninstall
+            return 1
+        fi
+        ok "数据目录已删除: ${SERVICE_DATA_DIR}"
+    else
+        rmdir "$DATA_DIR" 2>/dev/null || true
+    fi
 
     rp_cleanup_on_uninstall
 
     echo
     ok "wait-monitor 卸载完成"
-    info "  数据文件保留在 ${CYAN}$DATA_DIR${NC}"
+    if [ "$purge_data" = "1" ]; then
+        info "  已删除: systemd 服务、二进制文件、数据目录 ${CYAN}${SERVICE_DATA_DIR}${NC}（数据库、凭证等）"
+    else
+        info "  已删除: systemd 服务、二进制文件"
+        if [ "$data_dir_present" = "1" ]; then
+            info "  已保留: 数据目录 ${CYAN}${SERVICE_DATA_DIR}${NC}（数据库、凭证；重新安装会沿用原账户，初始密码不会重新生成）"
+            info "    如需彻底清除: ${CYAN}sudo bash install-wait.sh --uninstall --yes --purge-data${NC}"
+        else
+            info "  未发现数据目录 ${SERVICE_DATA_DIR}"
+        fi
+    fi
     echo
 }
 
@@ -2930,8 +3149,9 @@ print_usage() {
                                                  配置或修改反向代理（幂等）
   install-wait.sh --remove-reverse-proxy [选项]   清除本脚本管理的反向代理配置
   install-wait.sh --reverse-proxy-status          查看当前反向代理状态与配置路径
-  install-wait.sh --uninstall --yes [--keep-reverse-proxy]
-                                                 非交互卸载主程序（默认联动清理反代）
+  install-wait.sh --reset-password [用户名]        重置管理员密码（默认 admin；交互式隐藏输入）
+  install-wait.sh --uninstall --yes [--keep-reverse-proxy] [--purge-data|--keep-data]
+                                                 非交互卸载主程序（默认联动清理反代，默认保留数据）
   install-wait.sh --help                         显示本帮助
 
 反向代理选项:
@@ -2948,6 +3168,16 @@ print_usage() {
 清除选项:
   --restore-public-port    清除后把 wait-monitor 恢复为监听 0.0.0.0
   （默认保留当前监听地址；非交互模式下不会卸载 Caddy）
+
+卸载选项:
+  --purge-data             与 --uninstall 一起使用：同时删除数据目录 /opt/wait-monitor/data
+                           （数据库、凭证等，删除后不可恢复）
+  --keep-data              与 --uninstall 一起使用：保留数据目录（默认；--yes 不会删除数据）
+  （交互式卸载会明确询问是否删除数据目录，默认保留）
+
+重置密码说明:
+  --reset-password 会在终端隐藏输入新密码并二次确认（至少 8 位），通过 stdin 传给
+  wait-monitor chpasswd；密码不会出现在命令行参数或 shell 历史中。
 
 说明:
   本脚本只管理自己的配置文件（带 "Managed by install-wait.sh" 标记），不会改动其他站点；
@@ -3099,6 +3329,45 @@ parse_args() {
                 CLI_ACTION="uninstall"
                 shift
                 ;;
+            --purge-data)
+                if [ "$PURGE_DATA" = "no" ]; then
+                    err "--purge-data 与 --keep-data 不能同时使用"
+                    return 2
+                fi
+                PURGE_DATA="yes"
+                opt_count=$((opt_count + 1))
+                shift
+                ;;
+            --keep-data)
+                if [ "$PURGE_DATA" = "yes" ]; then
+                    err "--purge-data 与 --keep-data 不能同时使用"
+                    return 2
+                fi
+                PURGE_DATA="no"
+                opt_count=$((opt_count + 1))
+                shift
+                ;;
+            --reset-password)
+                if [ -n "$CLI_ACTION" ]; then
+                    err "只能指定一个动作"
+                    return 2
+                fi
+                CLI_ACTION="reset-password"
+                shift
+                if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+                    RESET_PASSWORD_USER="$1"
+                    shift
+                fi
+                ;;
+            --reset-password=*)
+                if [ -n "$CLI_ACTION" ]; then
+                    err "只能指定一个动作"
+                    return 2
+                fi
+                CLI_ACTION="reset-password"
+                RESET_PASSWORD_USER="${1#--reset-password=}"
+                shift
+                ;;
             --keep-reverse-proxy)
                 KEEP_REVERSE_PROXY=1
                 opt_count=$((opt_count + 1))
@@ -3121,10 +3390,14 @@ parse_args() {
 
     if [ -z "$CLI_ACTION" ]; then
         if [ "$opt_count" -gt 0 ] || [ "$ASSUME_YES" = "1" ]; then
-            err "缺少动作：请指定 --reverse-proxy / --remove-reverse-proxy / --reverse-proxy-status / --uninstall"
+            err "缺少动作：请指定 --reverse-proxy / --remove-reverse-proxy / --reverse-proxy-status / --reset-password / --uninstall"
             return 2
         fi
         return 0
+    fi
+    if [ "$PURGE_DATA" != "ask" ] && [ "$CLI_ACTION" != "uninstall" ]; then
+        err "--purge-data / --keep-data 只能与 --uninstall 一起使用"
+        return 2
     fi
     case "$CLI_ACTION" in
         reverse-proxy)
@@ -3140,6 +3413,16 @@ parse_args() {
         uninstall)
             if [ "$ASSUME_YES" != "1" ]; then
                 err "非交互卸载会删除服务与二进制，请加上 --yes 确认"
+                return 2
+            fi
+            ;;
+        reset-password)
+            if ! rp_validate_username "$RESET_PASSWORD_USER"; then
+                err "--reset-password 用户名格式无效: ${RESET_PASSWORD_USER}"
+                return 2
+            fi
+            if [ "$opt_count" -gt 0 ]; then
+                err "--reset-password 不接受其他选项"
                 return 2
             fi
             ;;
@@ -3177,6 +3460,10 @@ main() {
             NON_INTERACTIVE=1
             rp_show_status
             ;;
+        reset-password)
+            NON_INTERACTIVE=1
+            reset_admin_password "$RESET_PASSWORD_USER"
+            ;;
         uninstall)
             NON_INTERACTIVE=1
             uninstall_wait
@@ -3200,10 +3487,11 @@ main_menu() {
     info "  ${BOLD}8)${NC}  卸载 agent（无痕：删用户/数据/日志）"
     divider
     info "  ${BOLD}9)${NC}  反向代理管理（可选：Caddy / Nginx）"
-    info "  ${BOLD}10)${NC} 退出"
+    info "  ${BOLD}10)${NC} 重置管理员密码"
+    info "  ${BOLD}11)${NC} 退出"
     echo
 
-    read -r -p "  选择 [1-10]: " choice
+    read -r -p "  选择 [1-11]: " choice
     echo
 
     case $choice in
@@ -3216,7 +3504,8 @@ main_menu() {
         7) stop_service ;;
         8) uninstall_agent ;;
         9) reverse_proxy_menu ;;
-        10) exit 0 ;;
+        10) reset_admin_password ;;
+        11) exit 0 ;;
         *) err "无效选项" ;;
     esac
 }

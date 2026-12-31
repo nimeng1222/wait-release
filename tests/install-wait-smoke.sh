@@ -1337,22 +1337,264 @@ test_interactive_uninstall_prompts_for_reverse_proxy() {
     [ -f "${root}/usr/local/bin/wait-monitor" ] || fail "cancelled uninstall removed the binary"
     [ -f "$frag" ] || fail "cancelled uninstall removed the reverse proxy config"
 
-    # 回答 y(卸载) + n(保留反代) → 二进制删除，反代保留
-    printf 'y\nn\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/rp-uninstall-y-n.log" 2>&1 \
+    # 回答 y(卸载) + n(保留数据目录) + n(保留反代) → 二进制删除，数据和反代保留
+    printf 'y\nn\nn\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/rp-uninstall-y-n.log" 2>&1 \
         || { cat "${TEST_ROOT}/rp-uninstall-y-n.log" >&2; fail "interactive uninstall (keep rp) failed"; }
     assert_path_absent "${root}/usr/local/bin/wait-monitor"
     [ -f "$frag" ] || fail "declined reverse-proxy cleanup still removed the config"
 
-    # 回答 y(卸载) + y(清除反代) → 两者都删除
+    # 回答 y(卸载) + n(保留数据目录) + y(清除反代) → 二进制与反代删除，数据保留
     root="$(rp_new_root uninstall-interactive-both)"
     frag="${root}/etc/caddy/conf.d/wait-monitor.caddy"
     rp_run_ok "$root" 'install_default'
     rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
-    printf 'y\ny\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/rp-uninstall-y-y.log" 2>&1 \
+    printf 'y\nn\ny\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/rp-uninstall-y-y.log" 2>&1 \
         || { cat "${TEST_ROOT}/rp-uninstall-y-y.log" >&2; fail "interactive uninstall (clear rp) failed"; }
     assert_path_absent "${root}/usr/local/bin/wait-monitor"
     assert_path_absent "$frag"
     assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
+}
+
+# 已有旧数据但缺少初始凭据文件：安装收尾应明确说明沿用原账户并提示重置管理员密码
+test_install_existing_data_without_credentials_shows_reset_hint() {
+    local root
+    root="$(rp_new_root existing-data-no-creds)"
+    mkdir -p "${root}/opt/wait-monitor/data"
+    printf 'db' > "${root}/opt/wait-monitor/data/wait.db"
+    rp_run_ok "$root" 'install_default'
+    assert_file_contains "$RP_LAST_LOG" "检测到已有旧数据"
+    assert_file_contains "$RP_LAST_LOG" "沿用原账户"
+    assert_file_contains "$RP_LAST_LOG" "初始密码只在首次全新安装时生成"
+    assert_file_contains "$RP_LAST_LOG" "重置管理员密码"
+    assert_file_contains "$RP_LAST_LOG" "--reset-password"
+    assert_file_not_contains "$RP_LAST_LOG" "未能读取初始凭据文件"
+}
+
+rp_write_reset_mock_binary() {
+    local path="$1"
+    mkdir -p "$(dirname "$path")"
+    cat > "$path" <<'EOF'
+#!/usr/bin/env bash
+printf 'wait-monitor cwd=%s args=%s\n' "$PWD" "$*" >> "$MOCK_LOG"
+if [ -n "${MOCK_WAIT_RESET_STDIN_FILE:-}" ]; then
+    cat > "$MOCK_WAIT_RESET_STDIN_FILE"
+else
+    cat > /dev/null
+fi
+if [ -n "${MOCK_WAIT_RESET_OUTPUT:-}" ]; then
+    printf '%s\n' "$MOCK_WAIT_RESET_OUTPUT"
+fi
+exit "${MOCK_WAIT_RESET_EXIT:-0}"
+EOF
+    chmod +x "$path"
+}
+
+rp_prepare_reset_root() {
+    local root="$1"
+    mkdir -p "${root}/opt/wait-monitor/data"
+    printf 'db' > "${root}/opt/wait-monitor/data/wait.db"
+    rp_write_reset_mock_binary "${root}/usr/local/bin/wait-monitor"
+}
+
+# 重置管理员密码：CLI 默认 admin / 指定用户、隐藏输入二次确认、stdin 传递、校验与失败原因、服务用户 & 工作目录
+test_reset_admin_password_flow() {
+    local root bin root_cwd
+    root="$(rp_new_root reset-password)"
+    rp_prepare_reset_root "$root"
+    root_cwd="$(printf '%s' "${root}/opt/wait-monitor" | sed 's|//|/|g')"
+    export MOCK_WAIT_RESET_STDIN_FILE="${root}/reset-stdin.txt"
+
+    # 1. 默认 admin：密码经 stdin 传给 chpasswd，命令行参数与 mock 日志中不出现密码
+    rp_reset_log
+    printf 'newpass123\nnewpass123\n' | rp_run "$root" 'main --reset-password' > "${TEST_ROOT}/reset-ok.log" 2>&1 \
+        || { cat "${TEST_ROOT}/reset-ok.log" >&2; fail "reset-password default user failed"; }
+    assert_file_contains "$MOCK_LOG" "wait-monitor cwd=${root_cwd} args=chpasswd --user admin --password-stdin"
+    assert_file_contains "$MOCK_WAIT_RESET_STDIN_FILE" "newpass123"
+    assert_file_not_contains "$MOCK_LOG" "newpass123"
+    assert_file_contains "${TEST_ROOT}/reset-ok.log" "管理员 admin 的密码已重置"
+    assert_file_contains "${TEST_ROOT}/reset-ok.log" "登录会话已失效"
+
+    # 2. 指定用户名
+    rp_reset_log
+    printf 'anotherpass9\nanotherpass9\n' | rp_run "$root" 'main --reset-password operator' > "${TEST_ROOT}/reset-operator.log" 2>&1 \
+        || { cat "${TEST_ROOT}/reset-operator.log" >&2; fail "reset-password custom user failed"; }
+    assert_file_contains "$MOCK_LOG" "args=chpasswd --user operator --password-stdin"
+    assert_file_contains "${TEST_ROOT}/reset-operator.log" "管理员 operator 的密码已重置"
+
+    # 3. 空密码被拒绝，随后可重新输入合法密码
+    rp_reset_log
+    printf '\nnewpass123\nnewpass123\n' | rp_run "$root" 'main --reset-password' > "${TEST_ROOT}/reset-empty.log" 2>&1 \
+        || { cat "${TEST_ROOT}/reset-empty.log" >&2; fail "reset-password after empty password failed"; }
+    assert_file_contains "${TEST_ROOT}/reset-empty.log" "密码不能为空"
+    assert_file_contains "${TEST_ROOT}/reset-empty.log" "管理员 admin 的密码已重置"
+
+    # 4. 过短密码被拒绝
+    rp_reset_log
+    printf 'short\nnewpass123\nnewpass123\n' | rp_run "$root" 'main --reset-password' > "${TEST_ROOT}/reset-short.log" 2>&1 \
+        || { cat "${TEST_ROOT}/reset-short.log" >&2; fail "reset-password after short password failed"; }
+    assert_file_contains "${TEST_ROOT}/reset-short.log" "密码长度至少 8 位"
+    assert_file_contains "${TEST_ROOT}/reset-short.log" "管理员 admin 的密码已重置"
+
+    # 5. 两次输入不一致：提示后重试成功
+    rp_reset_log
+    printf 'newpass123\nwrongpass1\nnewpass456\nnewpass456\n' | rp_run "$root" 'main --reset-password' > "${TEST_ROOT}/reset-mismatch.log" 2>&1 \
+        || { cat "${TEST_ROOT}/reset-mismatch.log" >&2; fail "reset-password after mismatch failed"; }
+    assert_file_contains "${TEST_ROOT}/reset-mismatch.log" "两次输入的密码不一致"
+    assert_file_contains "${TEST_ROOT}/reset-mismatch.log" "管理员 admin 的密码已重置"
+    assert_file_contains "$MOCK_WAIT_RESET_STDIN_FILE" "newpass456"
+
+    # 6. 连续 3 次不一致：失败且不调用 wait-monitor
+    rp_reset_log
+    if printf 'aaaa1111\nbbbb2222\ncccc3333\ndddd4444\neeee5555\nffff6666\n' \
+        | rp_run "$root" 'main --reset-password' > "${TEST_ROOT}/reset-mismatch-fail.log" 2>&1; then
+        fail "reset-password succeeded after 3 mismatches"
+    fi
+    assert_file_contains "${TEST_ROOT}/reset-mismatch-fail.log" "密码输入失败次数过多"
+    assert_log_not_contains "wait-monitor"
+
+    # 7. stdin EOF：明确报错
+    rp_reset_log
+    if rp_run "$root" 'main --reset-password' </dev/null > "${TEST_ROOT}/reset-eof.log" 2>&1; then
+        fail "reset-password with EOF stdin unexpectedly succeeded"
+    fi
+    assert_file_contains "${TEST_ROOT}/reset-eof.log" "无法读取密码输入"
+    assert_log_not_contains "wait-monitor"
+
+    # 8. 非法用户名
+    rp_run_fail "$root" 'main --reset-password bad/name'
+    assert_file_contains "$RP_LAST_LOG" "用户名格式无效"
+
+    # 9. chpasswd 失败：透出原因并提示用户名不存在
+    rp_reset_log
+    export MOCK_WAIT_RESET_EXIT=1 MOCK_WAIT_RESET_OUTPUT='user "ghost" not found'
+    reset_status=0
+    printf 'newpass123\nnewpass123\n' | rp_run "$root" 'main --reset-password ghost' > "${TEST_ROOT}/reset-fail.log" 2>&1 || reset_status=$?
+    unset MOCK_WAIT_RESET_EXIT MOCK_WAIT_RESET_OUTPUT
+    [ "$reset_status" -ne 0 ] || fail "reset-password unexpectedly succeeded when chpasswd failed"
+    assert_file_contains "${TEST_ROOT}/reset-fail.log" "重置管理员密码失败"
+    assert_file_contains "${TEST_ROOT}/reset-fail.log" "用户 ghost 不存在"
+
+    # 10. 数据库文件不存在 / 未安装
+    local root_nodb
+    root_nodb="$(rp_new_root reset-password-nodb)"
+    rp_write_reset_mock_binary "${root_nodb}/usr/local/bin/wait-monitor"
+    rp_run_fail "$root_nodb" 'main --reset-password'
+    assert_file_contains "$RP_LAST_LOG" "未找到数据库文件"
+    rp_run_fail "$(rp_new_root reset-password-noinstall)" 'main --reset-password'
+    assert_file_contains "$RP_LAST_LOG" "未检测到 wait-monitor 可执行文件"
+
+    # 11. 以服务用户执行：id/runuser mock → runuser -u wait-monitor -- ... chpasswd（保持工作目录）
+    bin="${TEST_ROOT}/rp-reset-user-bin"
+    rm -rf "$bin"
+    mkdir -p "$bin"
+    cat > "${bin}/id" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-u" ] && [ "${2:-}" = "wait-monitor" ]; then
+    echo 0
+    exit 0
+fi
+exec /usr/bin/id "$@"
+EOF
+    chmod +x "${bin}/id"
+    cat > "${bin}/runuser" <<'EOF'
+#!/usr/bin/env bash
+printf 'runuser %s\n' "$*" >> "$MOCK_LOG"
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+    shift
+done
+shift || true
+exec "$@"
+EOF
+    chmod +x "${bin}/runuser"
+    export RP_TEST_BIN="$bin"
+    rp_reset_log
+    printf 'asuserpass7\nasuserpass7\n' | rp_run "$root" 'main --reset-password' > "${TEST_ROOT}/reset-runuser.log" 2>&1 \
+        || { cat "${TEST_ROOT}/reset-runuser.log" >&2; fail "reset-password via service user failed"; }
+    assert_file_contains "$MOCK_LOG" "runuser -u wait-monitor -- ${root}/usr/local/bin/wait-monitor chpasswd --user admin --password-stdin"
+    assert_file_contains "$MOCK_LOG" "wait-monitor cwd=${root_cwd} args=chpasswd --user admin --password-stdin"
+    assert_file_contains "$MOCK_WAIT_RESET_STDIN_FILE" "asuserpass7"
+
+    unset RP_TEST_BIN MOCK_WAIT_RESET_STDIN_FILE
+}
+
+rp_seed_wait_data() {
+    local root="$1"
+    mkdir -p "${root}/opt/wait-monitor/data"
+    printf 'db' > "${root}/opt/wait-monitor/data/wait.db"
+    printf '{"username":"admin","password":"x"}\n' > "${root}/opt/wait-monitor/data/initial-admin-credentials.json"
+    printf 'secret' > "${root}/opt/wait-monitor/data/.wait-secrets.key"
+}
+
+# 卸载数据目录选择：交互询问 + CLI --purge-data/--keep-data，--uninstall --yes 默认保留
+test_uninstall_data_purge_and_keep() {
+    local root data_dir
+    # 1. --uninstall --yes 不带选项：保留数据目录（兼容旧行为）
+    root="$(rp_new_root uninstall-data-keep-default)"
+    rp_run_ok "$root" 'install_default'
+    rp_seed_wait_data "$root"
+    data_dir="${root}/opt/wait-monitor/data"
+    rp_run_ok "$root" 'main --uninstall --yes'
+    assert_path_absent "${root}/usr/local/bin/wait-monitor"
+    [ -f "${data_dir}/wait.db" ] || fail "--uninstall --yes must keep data by default"
+    assert_file_contains "$RP_LAST_LOG" "已保留: 数据目录"
+    assert_file_contains "$RP_LAST_LOG" "初始密码不会重新生成"
+
+    # 2. --keep-data 显式保留
+    root="$(rp_new_root uninstall-data-keep-flag)"
+    rp_run_ok "$root" 'install_default'
+    rp_seed_wait_data "$root"
+    data_dir="${root}/opt/wait-monitor/data"
+    rp_run_ok "$root" 'main --uninstall --yes --keep-data'
+    [ -f "${data_dir}/wait.db" ] || fail "--keep-data removed data"
+    assert_file_contains "$RP_LAST_LOG" "已保留: 数据目录"
+
+    # 3. --purge-data 彻底删除
+    root="$(rp_new_root uninstall-data-purge-flag)"
+    rp_run_ok "$root" 'install_default'
+    rp_seed_wait_data "$root"
+    data_dir="${root}/opt/wait-monitor/data"
+    rp_run_ok "$root" 'main --uninstall --yes --purge-data'
+    assert_path_absent "$data_dir"
+    assert_path_absent "${root}/opt/wait-monitor"
+    assert_file_contains "$RP_LAST_LOG" "数据目录已删除"
+    assert_file_contains "$RP_LAST_LOG" "已删除: systemd 服务、二进制文件、数据目录"
+
+    # 4. 交互式：询问是否删除数据，回答 n 保留
+    root="$(rp_new_root uninstall-data-interactive-keep)"
+    rp_run_ok "$root" 'install_default'
+    rp_seed_wait_data "$root"
+    data_dir="${root}/opt/wait-monitor/data"
+    printf 'y\nn\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/uninstall-keep-data.log" 2>&1 \
+        || { cat "${TEST_ROOT}/uninstall-keep-data.log" >&2; fail "interactive uninstall keep-data failed"; }
+    [ -f "${data_dir}/wait.db" ] || fail "interactive keep-data removed data"
+    assert_file_contains "${TEST_ROOT}/uninstall-keep-data.log" "是否同时删除数据目录"
+    assert_file_contains "${TEST_ROOT}/uninstall-keep-data.log" "不可恢复"
+    assert_file_contains "${TEST_ROOT}/uninstall-keep-data.log" "已保留: 数据目录"
+
+    # 5. 交互式：回答 y 彻底删除
+    root="$(rp_new_root uninstall-data-interactive-purge)"
+    rp_run_ok "$root" 'install_default'
+    rp_seed_wait_data "$root"
+    data_dir="${root}/opt/wait-monitor/data"
+    printf 'y\ny\n' | rp_run "$root" 'uninstall_wait' > "${TEST_ROOT}/uninstall-purge-data.log" 2>&1 \
+        || { cat "${TEST_ROOT}/uninstall-purge-data.log" >&2; fail "interactive uninstall purge-data failed"; }
+    assert_path_absent "$data_dir"
+    assert_file_contains "${TEST_ROOT}/uninstall-purge-data.log" "数据目录已删除"
+    assert_file_contains "${TEST_ROOT}/uninstall-purge-data.log" "已删除: systemd 服务、二进制文件、数据目录"
+
+    # 6. 未安装但残留数据：--purge-data 仍可清除
+    root="$(rp_new_root uninstall-data-orphan)"
+    rp_seed_wait_data "$root"
+    data_dir="${root}/opt/wait-monitor/data"
+    rp_run_ok "$root" 'main --uninstall --yes --purge-data'
+    assert_path_absent "$data_dir"
+    assert_file_contains "$RP_LAST_LOG" "数据目录已删除"
+
+    # 7. 选项校验：互斥 & 只能与 --uninstall 搭配
+    rp_run_fail "$root" 'main --uninstall --yes --purge-data --keep-data'
+    assert_file_contains "$RP_LAST_LOG" "不能同时使用"
+    rp_run_fail "$root" 'main --reverse-proxy-status --purge-data'
+    assert_file_contains "$RP_LAST_LOG" "只能与 --uninstall 一起使用"
 }
 
 # 监听地址：--bind-localhost 只改 ExecStart 的 -l 主机部分，保留其余参数与低端口能力配置
@@ -1737,10 +1979,12 @@ test_reverse_proxy_menu_flow() {
     assert_path_absent "$main"
     assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
 
-    # 主菜单接线：9) 进入反向代理子菜单
+    # 主菜单接线：9) 进入反向代理子菜单，10) 重置管理员密码，11) 退出
     assert_file_contains "$CANONICAL" '9) reverse_proxy_menu ;;'
     assert_file_contains "$CANONICAL" '反向代理管理（可选：Caddy / Nginx）'
-    assert_file_contains "$CANONICAL" '10) exit 0 ;;'
+    assert_file_contains "$CANONICAL" '10) reset_admin_password ;;'
+    assert_file_contains "$CANONICAL" '重置管理员密码'
+    assert_file_contains "$CANONICAL" '11) exit 0 ;;'
     # 不使用 eval 拼接用户输入
     assert_file_not_contains "$CANONICAL" 'eval '
 }
@@ -1776,6 +2020,9 @@ test_nginx_validate_and_reload_failure_roll_back
 test_clear_removes_only_managed_config
 test_uninstall_cleans_reverse_proxy
 test_interactive_uninstall_prompts_for_reverse_proxy
+test_install_existing_data_without_credentials_shows_reset_hint
+test_reset_admin_password_flow
+test_uninstall_data_purge_and_keep
 test_bind_localhost_and_restore_public_port
 test_reverse_proxy_rejects_unsafe_input
 test_caddy_domain_conflict_and_wildcard
