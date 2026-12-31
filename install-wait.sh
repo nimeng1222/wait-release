@@ -2118,10 +2118,32 @@ rp_caddy_main_has_sites() {
     ' "$main_path"
 }
 
+# 现代 apt（>=1.5，Debian 9+ / Ubuntu 18.04+）自带 https 源支持，不再需要
+# apt-transport-https；Debian 13 上该包已从 trixie 仓库移除，强装会 404。
+# 版本无法识别时按现代 apt 处理（跳过该包）。
+rp_apt_supports_native_https() {
+    local ver major minor
+    ver="$(apt-get --version 2>/dev/null | awk 'NR==1 { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }')" || ver=""
+    case "$ver" in
+        *.*) ;;
+        *) return 0 ;;
+    esac
+    major="${ver%%.*}"
+    minor="${ver#*.}"
+    minor="${minor%%.*}"
+    case "$major" in ''|*[!0-9]*) return 0 ;; esac
+    case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
+    if [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 5 ]; }; then
+        return 0
+    fi
+    return 1
+}
+
 # 经用户确认后用官方源安装 Caddy（apt: Cloudsmith；dnf: 官方 COPR）。不静默安装。
 rp_install_caddy() {
     local key_url="https://dl.cloudsmith.io/public/caddy/stable/gpg.key"
     local list_url="https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt"
+    local -a deps
     if ! rp_consent_granted; then
         err "未检测到 Caddy；未加 --yes，不会自动安装"
         info "  手动安装参考: ${CYAN}https://caddyserver.com/docs/install${NC}"
@@ -2135,41 +2157,83 @@ rp_install_caddy() {
         return 1
     fi
     if command -v apt-get >/dev/null 2>&1; then
-        if ! command -v gpg >/dev/null 2>&1; then
-            err "缺少 gpg，无法导入 Caddy 官方 apt 源签名密钥"
-            info "  请先安装 gnupg，或手动安装 Caddy: https://caddyserver.com/docs/install"
+        step "通过 Caddy 官方 apt 源安装..."
+        # 必须先刷新索引再装依赖：索引过期时 apt-get install 会 404
+        # （Debian 13 trixie 上 apt-transport-https 3.0.3 即如此，索引更新后该包已不再存在）。
+        if ! apt-get -o Acquire::Retries=3 update; then
+            err "apt-get update 失败，无法刷新软件包索引"
+            info "  请检查网络/DNS/软件源配置（/etc/apt/sources.list*）后重试"
+            info "  或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
             return 1
         fi
-        step "通过 Caddy 官方 apt 源安装..."
-        if ! apt-get install -y debian-keyring debian-archive-keyring apt-transport-https ca-certificates curl; then
-            err "安装 apt 依赖失败"
+        deps=(ca-certificates curl gnupg)
+        if ! rp_apt_supports_native_https; then
+            deps+=(apt-transport-https)
+        fi
+        if ! apt-get install -y "${deps[@]}"; then
+            err "安装 apt 依赖失败: ${deps[*]}"
+            info "  请先运行 ${CYAN}apt-get update${NC} 后重试；若仍 404，请检查 /etc/apt/sources.list* 中失效的软件源"
+            info "  或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
+            return 1
+        fi
+        if ! command -v gpg >/dev/null 2>&1; then
+            err "缺少 gpg，无法导入 Caddy 官方 apt 源签名密钥"
+            info "  请先安装 gnupg 后重试，或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
             return 1
         fi
         mkdir -p "$(dirname "$CADDY_APT_KEYRING")" "$(dirname "$CADDY_APT_LIST")" || return 1
         if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$key_url" \
             | gpg --dearmor --yes -o "$CADDY_APT_KEYRING"; then
             err "导入 Caddy 官方 GPG 密钥失败"
+            info "  请检查网络能否访问 dl.cloudsmith.io 后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
             return 1
         fi
         if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$list_url" -o "$CADDY_APT_LIST"; then
             err "下载 Caddy 官方 apt 源列表失败"
+            info "  请检查网络能否访问 dl.cloudsmith.io 后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
             return 1
         fi
-        chmod 0644 "$CADDY_APT_KEYRING" "$CADDY_APT_LIST" || return 1
-        if ! apt-get update; then
-            err "apt-get update 失败"
+        if ! chmod 0644 "$CADDY_APT_KEYRING" "$CADDY_APT_LIST"; then
+            err "设置 Caddy apt 源文件权限失败"
+            info "  请检查 ${CADDY_APT_KEYRING} 与 ${CADDY_APT_LIST} 的权限后重试"
+            return 1
+        fi
+        if ! apt-get -o Acquire::Retries=3 update; then
+            err "添加 Caddy 官方源后 apt-get update 失败"
+            info "  请确认签名密钥与源列表正确（${CADDY_APT_KEYRING}、${CADDY_APT_LIST}）；如提示 NO_PUBKEY，删除 ${CADDY_APT_LIST} 后重试"
+            info "  或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
             return 1
         fi
         if ! apt-get install -y caddy; then
             err "安装 Caddy 失败"
+            info "  请先运行 ${CYAN}apt-get update${NC} 后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
             return 1
         fi
     elif command -v dnf >/dev/null 2>&1; then
         step "通过 Caddy 官方 COPR 源安装..."
-        if ! dnf install -y 'dnf-command(copr)' \
-            || ! dnf copr enable -y @caddy/caddy \
-            || ! dnf install -y caddy; then
+        if ! dnf -y makecache; then
+            err "dnf makecache 失败，无法刷新软件包元数据"
+            info "  请检查网络/软件源后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
+            return 1
+        fi
+        if ! dnf install -y 'dnf-command(copr)'; then
+            err "安装 dnf copr 插件失败"
+            info "  可尝试 ${CYAN}dnf install -y dnf-plugins-core${NC} 后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
+            return 1
+        fi
+        if ! dnf copr enable -y @caddy/caddy; then
+            err "启用 Caddy 官方 COPR 源失败"
+            info "  请检查上述 dnf 输出与网络后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
+            return 1
+        fi
+        if ! dnf -y makecache; then
+            err "启用 COPR 源后 dnf makecache 失败"
+            info "  请检查能否访问 copr 源后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
+            return 1
+        fi
+        if ! dnf install -y caddy; then
             err "安装 Caddy 失败"
+            info "  请先运行 ${CYAN}dnf makecache${NC} 后重试；或手动安装 Caddy: ${CYAN}https://caddyserver.com/docs/install${NC}"
             return 1
         fi
     else
@@ -2392,6 +2456,11 @@ rp_apply_nginx() {
     local conf_path link_path="" tls=0 work_dir cert_dir
     if ! command -v nginx >/dev/null 2>&1; then
         err "未检测到 nginx，请先安装 nginx 后重试"
+        if command -v apt-get >/dev/null 2>&1; then
+            info "  Debian/Ubuntu: ${CYAN}apt-get update && apt-get install -y nginx${NC}"
+        elif command -v dnf >/dev/null 2>&1; then
+            info "  Fedora/RHEL: ${CYAN}dnf install -y nginx${NC}"
+        fi
         return 1
     fi
     if [ ! -d "$NGINX_CONF_DIR" ]; then
@@ -2434,6 +2503,8 @@ rp_apply_nginx() {
     fi
     if ! command -v certbot >/dev/null 2>&1; then
         info "  如需 HTTPS：安装 certbot 后执行 ${CYAN}certbot --nginx -d ${RP_DOMAIN}${NC}，再重新运行本配置即可自动接入证书"
+        info "    Debian/Ubuntu: ${CYAN}apt-get update && apt-get install -y certbot python3-certbot-nginx${NC}"
+        info "    Fedora/RHEL: ${CYAN}dnf install -y certbot python3-certbot-nginx${NC}"
         return 0
     fi
     if ! rp_consent_certbot; then

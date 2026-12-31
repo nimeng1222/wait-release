@@ -496,6 +496,40 @@ assert_files_equal() {
 
 rp_reset_log() {
     : > "$MOCK_LOG"
+    rm -f "${MOCK_LOG}.updated" "${MOCK_LOG}.dnf-makecache"
+}
+
+assert_log_count() {
+    local pattern="$1" expected="$2" actual
+    actual="$(grep -Fc -- "$pattern" "$MOCK_LOG" || true)"
+    if [ "$actual" -ne "$expected" ]; then
+        printf '%s\n' "--- mock log ---" >&2
+        cat "$MOCK_LOG" >&2
+        fail "expected ${expected} occurrence(s) of '${pattern}' in mock log, got ${actual}"
+    fi
+}
+
+assert_log_order() {
+    local first="$1" second="$2" first_line second_line
+    first_line="$(grep -Fn -- "$first" "$MOCK_LOG" | head -n 1 | cut -d: -f1)"
+    second_line="$(grep -Fn -- "$second" "$MOCK_LOG" | head -n 1 | cut -d: -f1)"
+    if [ -z "$first_line" ] || [ -z "$second_line" ] || [ "$first_line" -ge "$second_line" ]; then
+        printf '%s\n' "--- mock log ---" >&2
+        cat "$MOCK_LOG" >&2
+        fail "expected '$first' (line ${first_line:-none}) before '$second' (line ${second_line:-none})"
+    fi
+}
+
+# 第 $2 次出现 $1 的行号必须早于 $3 首次出现的行号。
+assert_log_index_before() {
+    local first="$1" occurrence="$2" second="$3" first_line second_line
+    first_line="$(grep -Fn -- "$first" "$MOCK_LOG" | sed -n "${occurrence}p" | cut -d: -f1)"
+    second_line="$(grep -Fn -- "$second" "$MOCK_LOG" | head -n 1 | cut -d: -f1)"
+    if [ -z "$first_line" ] || [ -z "$second_line" ] || [ "$first_line" -ge "$second_line" ]; then
+        printf '%s\n' "--- mock log ---" >&2
+        cat "$MOCK_LOG" >&2
+        fail "expected occurrence #${occurrence} of '$first' (line ${first_line:-none}) before '$second' (line ${second_line:-none})"
+    fi
 }
 
 rp_list_dir() {
@@ -637,9 +671,41 @@ EOF
     cat > "${RP_MOCK_BIN}/apt-get" <<'EOF'
 #!/usr/bin/env bash
 printf 'apt-get %s\n' "$*" >> "$MOCK_LOG"
-if [ "${1:-}" = "install" ] && [[ " $* " == *" caddy "* ]]; then
-    cp "$MOCK_CADDY_TEMPLATE" "${RP_TEST_BIN}/caddy"
-    chmod +x "${RP_TEST_BIN}/caddy"
+if [ "${1:-}" = "--version" ]; then
+    if [ -n "${MOCK_APT_VERSION:-}" ]; then
+        printf '%s\n' "$MOCK_APT_VERSION"
+    fi
+    exit 0
+fi
+if [ -n "${MOCK_APT_FAIL_PATTERN:-}" ] && [[ "$*" == *"${MOCK_APT_FAIL_PATTERN}"* ]]; then
+    printf 'E: mock apt failure (%s)\n' "${MOCK_APT_FAIL_PATTERN}" >&2
+    exit 100
+fi
+has_update=0
+has_install=0
+for arg in "$@"; do
+    case "$arg" in
+        update) has_update=1 ;;
+        install) has_install=1 ;;
+    esac
+done
+if [ "$has_update" -eq 1 ]; then
+    : > "${MOCK_LOG}.updated"
+    exit 0
+fi
+if [ "$has_install" -eq 1 ]; then
+    if [ "${MOCK_APT_REQUIRE_UPDATE:-0}" = "1" ] && [ ! -f "${MOCK_LOG}.updated" ]; then
+        printf 'E: mock: apt-get install ran before apt-get update (stale index)\n' >&2
+        exit 100
+    fi
+    if [ "${MOCK_APT_TRANSPORT_404:-0}" = "1" ] && [[ "$*" == *"apt-transport-https"* ]]; then
+        printf 'Err:1 http://ftp.debian.org/debian trixie/main amd64 apt-transport-https 3.0.3\n  404  Not Found\n' >&2
+        exit 100
+    fi
+    if [[ " $* " == *" caddy "* ]]; then
+        cp "$MOCK_CADDY_TEMPLATE" "${RP_TEST_BIN}/caddy"
+        chmod +x "${RP_TEST_BIN}/caddy"
+    fi
 fi
 exit "${MOCK_APT_EXIT:-0}"
 EOF
@@ -667,6 +733,20 @@ EOF
     cat > "${RP_MOCK_BIN}/dnf" <<'EOF'
 #!/usr/bin/env bash
 printf 'dnf %s\n' "$*" >> "$MOCK_LOG"
+case " $* " in
+    *" makecache "*)
+        : > "${MOCK_LOG}.dnf-makecache"
+        exit 0
+        ;;
+esac
+if [ -n "${MOCK_DNF_FAIL_PATTERN:-}" ] && [[ "$*" == *"${MOCK_DNF_FAIL_PATTERN}"* ]]; then
+    printf 'Error: mock dnf failure (%s)\n' "${MOCK_DNF_FAIL_PATTERN}" >&2
+    exit 1
+fi
+if [ "${MOCK_DNF_REQUIRE_MAKECACHE:-0}" = "1" ] && [[ " $* " == *" install "* ]] && [ ! -f "${MOCK_LOG}.dnf-makecache" ]; then
+    printf 'Error: mock: dnf makecache was not run before install\n' >&2
+    exit 1
+fi
 if [ "${1:-}" = "install" ] && [[ " $* " == *" caddy "* ]]; then
     cp "$MOCK_CADDY_TEMPLATE" "${RP_TEST_BIN}/caddy"
     chmod +x "${RP_TEST_BIN}/caddy"
@@ -1451,14 +1531,11 @@ test_switching_reverse_proxy_type() {
     assert_file_contains "${root}/etc/wait-monitor/reverse-proxy.state" "RP_TYPE=caddy"
 }
 
-# Caddy 未安装：无 --yes 拒绝安装（给指引）；带 --yes 用官方 apt/dnf 源安装
-test_caddy_install_requires_consent_and_uses_official_repo() {
-    local root bin
-    root="$(rp_new_root caddy-install-apt)"
-    mkdir -p "${root}/usr/share/keyrings" "${root}/etc/apt/sources.list.d"
-    bin="${TEST_ROOT}/rp-apt-bin"
+# 构造最小 PATH：apt-get/gpg 用共享 mock，curl 用只响应 Cloudsmith 的 mock，
+# 避免遮蔽其它测试的 release 下载 curl mock。
+rp_make_apt_caddy_toolbox() {
+    local bin="$1"
     rp_make_toolbox "$bin" systemctl nginx ss sleep apt-get gpg
-    # 只在这个最小 PATH 里放 cloudsmith 专用 curl mock，避免遮蔽其它测试的 release 下载 mock
     cat > "${bin}/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$MOCK_LOG"
@@ -1483,6 +1560,15 @@ case "$url" in
 esac
 EOF
     chmod +x "${bin}/curl"
+}
+
+# Caddy 未安装：无 --yes 拒绝安装（给指引）；带 --yes 用官方 apt/dnf 源安装
+test_caddy_install_requires_consent_and_uses_official_repo() {
+    local root bin
+    root="$(rp_new_root caddy-install-apt)"
+    mkdir -p "${root}/usr/share/keyrings" "${root}/etc/apt/sources.list.d"
+    bin="${TEST_ROOT}/rp-apt-bin"
+    rp_make_apt_caddy_toolbox "$bin"
     export RP_TEST_BIN="$bin" RP_TEST_PATH_ONLY=1
 
     # 1. 未加 --yes：不装，给出手动安装指引
@@ -1493,14 +1579,18 @@ EOF
     assert_file_contains "$RP_LAST_LOG" "caddyserver.com/docs/install"
     assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
 
-    # 2. 带 --yes：官方 Cloudsmith apt 源 + 校验后的配置
+    # 2. 带 --yes：先 apt-get update 再安装依赖；官方 Cloudsmith apt 源 + 校验后的配置
     rp_reset_log
     rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
-    assert_log_contains "apt-get install -y debian-keyring debian-archive-keyring apt-transport-https ca-certificates curl"
+    assert_log_count "apt-get -o Acquire::Retries=3 update" 2
+    assert_log_contains "apt-get install -y ca-certificates curl gnupg"
+    assert_log_not_contains "apt-transport-https"
+    assert_log_order "apt-get -o Acquire::Retries=3 update" "apt-get install -y ca-certificates curl gnupg"
+    assert_log_index_before "apt-get -o Acquire::Retries=3 update" 2 "apt-get install -y caddy"
+    assert_log_index_before "apt-get install -y ca-certificates curl gnupg" 1 "apt-get install -y caddy"
     assert_log_contains "curl --proto =https --proto-redir =https --tlsv1.2 -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key"
     assert_log_contains "gpg --dearmor --yes -o ${root}/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
     assert_log_contains "curl --proto =https --proto-redir =https --tlsv1.2 -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o ${root}/etc/apt/sources.list.d/caddy-stable.list"
-    assert_log_contains "apt-get update"
     assert_log_contains "apt-get install -y caddy"
     assert_file_contains "${root}/usr/share/keyrings/caddy-stable-archive-keyring.gpg" "DEARMORED-KEY"
     assert_file_contains "${root}/etc/apt/sources.list.d/caddy-stable.list" "dl.cloudsmith.io/public/caddy/stable"
@@ -1539,21 +1629,82 @@ EOF
     assert_path_absent "${root}/etc/caddy/conf.d/wait-monitor.caddy"
     assert_path_absent "${root}/etc/wait-monitor/reverse-proxy.state"
 
-    # 3. dnf 分支（官方 COPR）
+    # 3. dnf 分支（官方 COPR）：先 makecache 再安装，启用 COPR 后再次 makecache
     local root_dnf bin_dnf
     root_dnf="$(rp_new_root caddy-install-dnf)"
     bin_dnf="${TEST_ROOT}/rp-dnf-bin"
     rp_make_toolbox "$bin_dnf" systemctl nginx ss sleep dnf
-    export RP_TEST_BIN="$bin_dnf" RP_TEST_PATH_ONLY=1
+    export RP_TEST_BIN="$bin_dnf" RP_TEST_PATH_ONLY=1 MOCK_DNF_REQUIRE_MAKECACHE=1
     rp_reset_log
     rp_run_ok "$root_dnf" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_log_count "dnf -y makecache" 2
+    assert_log_order "dnf -y makecache" "dnf install -y dnf-command(copr)"
+    assert_log_index_before "dnf -y makecache" 2 "dnf install -y caddy"
     assert_log_contains "dnf install -y dnf-command(copr)"
     assert_log_contains "dnf copr enable -y @caddy/caddy"
     assert_log_contains "dnf install -y caddy"
     assert_file_contains "${root_dnf}/etc/caddy/conf.d/wait-monitor.caddy" "monitor.example.com {"
     assert_file_contains "${root_dnf}/etc/wait-monitor/reverse-proxy.state" "RP_CADDY_INSTALLED=1"
 
-    unset RP_TEST_BIN RP_TEST_PATH_ONLY
+    unset RP_TEST_BIN RP_TEST_PATH_ONLY MOCK_DNF_REQUIRE_MAKECACHE
+}
+
+# 回归：Debian 13 (trixie) 索引过期时 apt-transport-https 404。
+# 现代 apt 不再安装 apt-transport-https，且 apt-get update 必须先于 apt-get install；
+# 旧版 apt 仍会安装该包，但同样先 update；若仍 404 则报错并给出下一步。
+test_caddy_apt_dependency_ordering_and_transport_https() {
+    local root bin
+    bin="${TEST_ROOT}/rp-apt-order-bin"
+    rp_make_apt_caddy_toolbox "$bin"
+    export RP_TEST_BIN="$bin" RP_TEST_PATH_ONLY=1
+    export MOCK_APT_REQUIRE_UPDATE=1 MOCK_APT_TRANSPORT_404=1
+
+    # 1. 现代 apt（mock --version 无输出 → 视为现代）：即使 apt-transport-https 会 404 也不请求它
+    root="$(rp_new_root caddy-apt-order-modern)"
+    mkdir -p "${root}/usr/share/keyrings" "${root}/etc/apt/sources.list.d"
+    rm -f "${bin}/caddy"
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_log_count "apt-get -o Acquire::Retries=3 update" 2
+    assert_log_not_contains "apt-transport-https"
+    assert_log_order "apt-get -o Acquire::Retries=3 update" "apt-get install -y ca-certificates curl gnupg"
+    assert_log_index_before "apt-get -o Acquire::Retries=3 update" 2 "apt-get install -y caddy"
+    assert_file_contains "${root}/etc/caddy/conf.d/wait-monitor.caddy" "monitor.example.com {"
+
+    # 2. 旧版 apt（1.4）：仍安装 apt-transport-https，但 update 已在 install 之前
+    unset MOCK_APT_TRANSPORT_404
+    export MOCK_APT_VERSION="apt 1.4.11 (amd64)"
+    root="$(rp_new_root caddy-apt-order-old)"
+    mkdir -p "${root}/usr/share/keyrings" "${root}/etc/apt/sources.list.d"
+    rm -f "${bin}/caddy"
+    rp_reset_log
+    rp_run_ok "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_log_contains "apt-get install -y ca-certificates curl gnupg apt-transport-https"
+    assert_log_order "apt-get -o Acquire::Retries=3 update" "apt-get install -y ca-certificates curl gnupg apt-transport-https"
+
+    # 3. 旧版 apt + apt-transport-https 404：失败但提示下一步（更新索引 / 手动安装）
+    export MOCK_APT_TRANSPORT_404=1
+    root="$(rp_new_root caddy-apt-order-404)"
+    mkdir -p "${root}/usr/share/keyrings" "${root}/etc/apt/sources.list.d"
+    rm -f "${bin}/caddy"
+    rp_reset_log
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_log_order "apt-get -o Acquire::Retries=3 update" "apt-get install -y ca-certificates curl gnupg apt-transport-https"
+    assert_file_contains "$RP_LAST_LOG" "安装 apt 依赖失败"
+    assert_file_contains "$RP_LAST_LOG" "apt-get update"
+    assert_file_contains "$RP_LAST_LOG" "caddyserver.com/docs/install"
+    assert_log_not_contains "gpg --dearmor"
+
+    # 4. apt-get update 本身失败：明确报错且不继续 install
+    unset MOCK_APT_VERSION MOCK_APT_TRANSPORT_404 MOCK_APT_REQUIRE_UPDATE
+    export MOCK_APT_FAIL_PATTERN="Acquire::Retries=3 update"
+    root="$(rp_new_root caddy-apt-update-fail)"
+    rp_reset_log
+    rp_run_fail "$root" 'main --reverse-proxy caddy --domain monitor.example.com --yes'
+    assert_file_contains "$RP_LAST_LOG" "apt-get update 失败"
+    assert_file_contains "$RP_LAST_LOG" "caddyserver.com/docs/install"
+    assert_log_not_contains "apt-get install"
+    unset MOCK_APT_FAIL_PATTERN RP_TEST_BIN RP_TEST_PATH_ONLY
 }
 
 # 交互菜单：9) 反向代理管理 → 配置 / 状态 / 清除 / 帮助
@@ -1631,6 +1782,7 @@ test_caddy_domain_conflict_and_wildcard
 test_reverse_proxy_port_conflict
 test_switching_reverse_proxy_type
 test_caddy_install_requires_consent_and_uses_official_repo
+test_caddy_apt_dependency_ordering_and_transport_https
 test_reverse_proxy_menu_flow
 
 printf 'install-wait smoke tests passed\n'
